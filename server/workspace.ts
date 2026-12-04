@@ -11,6 +11,7 @@
 // Optional bearer auth: set TANDEMCAD_API_TOKEN=<secret> to require `Authorization: Bearer <secret>`.
 import type { Plugin, Connect } from 'vite';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { constants as fsConstants, createReadStream, existsSync, lstatSync, readFileSync, realpathSync, watch as fsWatch, type FSWatcher } from 'node:fs';
 import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
@@ -299,7 +300,7 @@ async function scanWorkspaceModels(realRoot: string): Promise<WorkspaceModel[]> 
   return models;
 }
 
-function matchWorkspaceEndpoint(pathname: string): '' | 'root' | 'file' | 'review' | 'events' {
+function matchWorkspaceEndpoint(pathname: string): '' | 'root' | 'file' | 'review' | 'events' | 'context' | 'handoff' {
   const idx = pathname.indexOf('/api/workspace');
   if (idx === -1) return '';
   const suffix = pathname.slice(idx);
@@ -307,7 +308,101 @@ function matchWorkspaceEndpoint(pathname: string): '' | 'root' | 'file' | 'revie
   if (suffix === '/api/workspace/file') return 'file';
   if (suffix === '/api/workspace/review') return 'review';
   if (suffix === '/api/workspace/events') return 'events';
+  if (suffix === '/api/workspace/context') return 'context';
+  if (suffix === '/api/workspace/handoff') return 'handoff';
   return '';
+}
+
+const SOURCE_EXTS = new Set(['.py', '.scad', '.ts', '.js', '.fcstd', '.f3d', '.sldprt', '.sldasm', '.md']);
+
+function readGitSnapshot(realRoot: string) {
+  const run = (args: string[]): string => {
+    try {
+      return execFileSync('git', args, { cwd: realRoot, encoding: 'utf-8', timeout: 2500, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    } catch {
+      return '';
+    }
+  };
+  const branch = run(['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (!branch) return null;
+  const head = run(['log', '-1', '--format=%h %s']);
+  const recentRaw = run(['log', '-5', '--oneline']);
+  const statusRaw = run(['status', '--short']);
+  const recentCommits = recentRaw ? recentRaw.split('\n').filter(Boolean) : [];
+  const dirtyFiles = statusRaw ? statusRaw.split('\n').filter(Boolean).slice(0, 25) : [];
+  return { branch, head, recentCommits, dirtyFiles };
+}
+
+async function discoverRelatedSources(realRoot: string, modelRel: string): Promise<string[]> {
+  const stem = basename(modelRel, extname(modelRel)).toLowerCase();
+  const modelTop = modelRel.split('/')[0]?.toLowerCase() || '';
+  const folderSegs = dirname(modelRel)
+    .toLowerCase()
+    .split(/[/_\-\s]+/)
+    .filter((s) => s.length >= 3 && !['cad', 'exports', 'export', 'models', 'parts'].includes(s));
+  const stop = new Set(['left', 'right', 'organic', 'part', 'model', 'mesh', 'export', 'cad', 'v1', 'v2', 'r1', 'r2', 'r1c', 'assy']);
+  const tokens = stem.split(/[_\-\s]+/).filter((t) => t.length >= 3 && !stop.has(t));
+  const scored: Array<{ rel: string; score: number }> = [];
+  const queue = [realRoot];
+  let visited = 0;
+
+  while (queue.length && visited < 4000) {
+    const dir = queue.shift()!;
+    let entries;
+    try { entries = await readdir(dir, { withFileTypes: true }); }
+    catch { continue; }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.name.startsWith('~$') || SKIP_DIRS.has(entry.name)) continue;
+      if (entry.isSymbolicLink()) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        // Explore matching top-level directory (e.g. cad/) first
+        if (dir === realRoot && entry.name.toLowerCase() === modelTop) queue.unshift(full);
+        else queue.push(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      visited++;
+      const ext = extname(entry.name).toLowerCase();
+      if (!SOURCE_EXTS.has(ext)) continue;
+      const rel = relative(realRoot, full).split(sep).join('/');
+      const low = rel.toLowerCase();
+      const baseLow = basename(rel, ext).toLowerCase();
+      const words = new Set(low.replace(/\.[^.]+$/, '').split(/[/._\-\s]+/).filter(Boolean));
+      const baseWords = new Set(baseLow.split(/[_\-\s]+/).filter(Boolean));
+
+      let score = 0;
+      if (baseLow === stem || low.includes(stem)) score += 30;
+      let tokenHits = 0;
+      for (const tok of tokens) {
+        if (baseWords.has(tok)) { score += 9; tokenHits++; }
+        else if (words.has(tok)) { score += 5; tokenHits++; }
+      }
+      let folderHits = 0;
+      for (const fs of folderSegs) {
+        if (words.has(fs)) { score += 6; folderHits++; }
+      }
+      if (tokenHits === 0 && folderHits === 0) continue;
+      if (modelTop && low.startsWith(`${modelTop}/`)) score += 5;
+      if (ext === '.py' || ext === '.scad') score += 9;
+      if (score >= 9) scored.push({ rel, score });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.rel.localeCompare(b.rel));
+  return scored.slice(0, 8).map((s) => s.rel);
+}
+
+function handoffFilePath(realRoot: string, safeRel: string): string {
+  const segs = ['.tandemcad', 'handoff', ...safeRel.split('/')];
+  segs[segs.length - 1] = `${segs[segs.length - 1]}.json`;
+  assertNoSymlinkComponents(realRoot, segs);
+  const abs = resolve(realRoot, ...segs);
+  const rootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+  const handoffRoot = resolve(realRoot, '.tandemcad', 'handoff') + sep;
+  if (!abs.startsWith(rootPrefix) || !abs.startsWith(handoffRoot)) {
+    throw new HttpError(403, 'handoff path escapes .tandemcad/handoff');
+  }
+  return abs;
 }
 
 export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opts: WorkspaceOptions = {}): Connect.NextHandleFunction {
@@ -436,6 +531,90 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
         return;
       }
 
+      if (ep === 'context' && req.method === 'GET') {
+        const rawPath = url.searchParams.get('path') || '';
+        let safeRel = '';
+        if (rawPath) safeRel = resolveSafeModelPath(realRoot, rawPath).rel;
+        const git = readGitSnapshot(realRoot);
+        const relatedSources = safeRel ? await discoverRelatedSources(realRoot, safeRel) : [];
+        let handoff: { constraints: string[]; journal: Array<{ id: string; provider: string; prompt: string; summary: string; tools: string[]; at: string; rev?: string }> } = {
+          constraints: [],
+          journal: [],
+        };
+        if (safeRel) {
+          const hpath = handoffFilePath(realRoot, safeRel);
+          if (existsSync(hpath)) {
+            try {
+              const parsed = JSON.parse(await readFile(hpath, 'utf-8'));
+              if (Array.isArray(parsed?.constraints)) handoff.constraints = parsed.constraints.filter((x: unknown) => typeof x === 'string');
+              if (Array.isArray(parsed?.journal)) handoff.journal = parsed.journal.slice(-20);
+            } catch { /* ignore corrupt handoff */ }
+          }
+        }
+        sendJson(200, {
+          rootName: basename(realRoot),
+          modelPath: safeRel || null,
+          git,
+          relatedSources,
+          handoff,
+        });
+        return;
+      }
+
+      if (ep === 'handoff' && req.method === 'PUT') {
+        const { rel } = resolveSafeModelPath(realRoot, url.searchParams.get('path') || '');
+        const rawBody = await readBodyLimited(req, 8 * 1024 * 1024);
+        let payload: any;
+        try { payload = JSON.parse(rawBody.toString('utf-8')); }
+        catch { throw new HttpError(400, 'invalid JSON body'); }
+
+        const tandemDir = join(realRoot, '.tandemcad');
+        const handoffDir = join(tandemDir, 'handoff');
+        await mkdir(handoffDir, { recursive: true });
+        assertNoSymlinkComponents(realRoot, ['.tandemcad', '.gitignore']);
+        try { await writeFile(join(tandemDir, '.gitignore'), '*\n', { encoding: 'utf-8', flag: 'wx' }); }
+        catch (e: any) { if (e?.code !== 'EEXIST') throw e; }
+
+        const hpath = handoffFilePath(realRoot, rel);
+        await mkdir(dirname(hpath), { recursive: true });
+        const state = {
+          schema: 1,
+          file: rel,
+          updated: new Date().toISOString(),
+          constraints: Array.isArray(payload.constraints)
+            ? payload.constraints.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 40)
+            : [],
+          journal: Array.isArray(payload.journal) ? payload.journal.slice(-24) : [],
+        };
+        await writeFile(hpath, JSON.stringify(state, null, 2) + '\n', 'utf-8');
+
+        let writtenMarkdown: string | null = null;
+        if (typeof payload.markdown === 'string' && payload.markdown.trim()) {
+          assertNoSymlinkComponents(realRoot, ['.tandemcad', 'handoff', 'HANDOFF.md']);
+          await writeFile(join(handoffDir, 'HANDOFF.md'), payload.markdown.trimEnd() + '\n', 'utf-8');
+          writtenMarkdown = '.tandemcad/handoff/HANDOFF.md';
+        }
+
+        let writtenSnapshot: string | null = null;
+        if (typeof payload.snapshotDataUrl === 'string' && payload.snapshotDataUrl.startsWith('data:image/png;base64,')) {
+          const b64 = payload.snapshotDataUrl.slice('data:image/png;base64,'.length);
+          const png = Buffer.from(b64, 'base64');
+          if (png.length > 0 && png.length <= 6 * 1024 * 1024) {
+            assertNoSymlinkComponents(realRoot, ['.tandemcad', 'handoff', 'view.png']);
+            await writeFile(join(handoffDir, 'view.png'), png);
+            writtenSnapshot = '.tandemcad/handoff/view.png';
+          }
+        }
+
+        sendJson(200, {
+          ok: true,
+          handoffPath: `.tandemcad/handoff/${rel}.json`,
+          markdownPath: writtenMarkdown,
+          snapshotPath: writtenSnapshot,
+        });
+        return;
+      }
+
       if (ep === 'root' && req.method === 'GET') {
         sendJson(200, { enabled: false, models: [] });
         return;
@@ -462,6 +641,90 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
         req.on('close', () => {
           sseClients.delete(res);
           stopWatcherIfIdle();
+        });
+        return;
+      }
+
+      if (ep === 'context' && req.method === 'GET') {
+        const rawPath = url.searchParams.get('path') || '';
+        let safeRel = '';
+        if (rawPath) safeRel = resolveSafeModelPath(realRoot, rawPath).rel;
+        const git = readGitSnapshot(realRoot);
+        const relatedSources = safeRel ? await discoverRelatedSources(realRoot, safeRel) : [];
+        let handoff: { constraints: string[]; journal: Array<{ id: string; provider: string; prompt: string; summary: string; tools: string[]; at: string; rev?: string }> } = {
+          constraints: [],
+          journal: [],
+        };
+        if (safeRel) {
+          const hpath = handoffFilePath(realRoot, safeRel);
+          if (existsSync(hpath)) {
+            try {
+              const parsed = JSON.parse(await readFile(hpath, 'utf-8'));
+              if (Array.isArray(parsed?.constraints)) handoff.constraints = parsed.constraints.filter((x: unknown) => typeof x === 'string');
+              if (Array.isArray(parsed?.journal)) handoff.journal = parsed.journal.slice(-20);
+            } catch { /* ignore corrupt handoff */ }
+          }
+        }
+        sendJson(200, {
+          rootName: basename(realRoot),
+          modelPath: safeRel || null,
+          git,
+          relatedSources,
+          handoff,
+        });
+        return;
+      }
+
+      if (ep === 'handoff' && req.method === 'PUT') {
+        const { rel } = resolveSafeModelPath(realRoot, url.searchParams.get('path') || '');
+        const rawBody = await readBodyLimited(req, 8 * 1024 * 1024);
+        let payload: any;
+        try { payload = JSON.parse(rawBody.toString('utf-8')); }
+        catch { throw new HttpError(400, 'invalid JSON body'); }
+
+        const tandemDir = join(realRoot, '.tandemcad');
+        const handoffDir = join(tandemDir, 'handoff');
+        await mkdir(handoffDir, { recursive: true });
+        assertNoSymlinkComponents(realRoot, ['.tandemcad', '.gitignore']);
+        try { await writeFile(join(tandemDir, '.gitignore'), '*\n', { encoding: 'utf-8', flag: 'wx' }); }
+        catch (e: any) { if (e?.code !== 'EEXIST') throw e; }
+
+        const hpath = handoffFilePath(realRoot, rel);
+        await mkdir(dirname(hpath), { recursive: true });
+        const state = {
+          schema: 1,
+          file: rel,
+          updated: new Date().toISOString(),
+          constraints: Array.isArray(payload.constraints)
+            ? payload.constraints.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 40)
+            : [],
+          journal: Array.isArray(payload.journal) ? payload.journal.slice(-24) : [],
+        };
+        await writeFile(hpath, JSON.stringify(state, null, 2) + '\n', 'utf-8');
+
+        let writtenMarkdown: string | null = null;
+        if (typeof payload.markdown === 'string' && payload.markdown.trim()) {
+          assertNoSymlinkComponents(realRoot, ['.tandemcad', 'handoff', 'HANDOFF.md']);
+          await writeFile(join(handoffDir, 'HANDOFF.md'), payload.markdown.trimEnd() + '\n', 'utf-8');
+          writtenMarkdown = '.tandemcad/handoff/HANDOFF.md';
+        }
+
+        let writtenSnapshot: string | null = null;
+        if (typeof payload.snapshotDataUrl === 'string' && payload.snapshotDataUrl.startsWith('data:image/png;base64,')) {
+          const b64 = payload.snapshotDataUrl.slice('data:image/png;base64,'.length);
+          const png = Buffer.from(b64, 'base64');
+          if (png.length > 0 && png.length <= 6 * 1024 * 1024) {
+            assertNoSymlinkComponents(realRoot, ['.tandemcad', 'handoff', 'view.png']);
+            await writeFile(join(handoffDir, 'view.png'), png);
+            writtenSnapshot = '.tandemcad/handoff/view.png';
+          }
+        }
+
+        sendJson(200, {
+          ok: true,
+          handoffPath: `.tandemcad/handoff/${rel}.json`,
+          markdownPath: writtenMarkdown,
+          snapshotPath: writtenSnapshot,
         });
         return;
       }

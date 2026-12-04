@@ -161,6 +161,14 @@ export class MeasureTool {
 
   get count() { return this.items.length; }
 
+  /** Snapshot of all active 3D measurements for Context Packet / Agent Handoff. */
+  entries(): Array<{ kind: MeasureKind; text: string }> {
+    return this.items.map((it) => ({
+      kind: it.kind,
+      text: it.label.element.textContent || '',
+    })).filter((e) => e.text.length > 0);
+  }
+
   private dispose(it: Item) {
     this.group.remove(it.line, it.label);
     it.label.element.remove();

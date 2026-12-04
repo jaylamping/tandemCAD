@@ -111,6 +111,11 @@
             <path d="M3.5 7.5a2 2 0 0 1 2-2h1.6l1.1-1.6h3.6l1.1 1.6h1.6a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-7Z"/><circle cx="10" cy="11" r="2.6"/>
           </svg>
         </button>
+        <button id="btn-handoff" type="button" class="icon-btn" title="Cross-agent Context Packet & Handoff (H)" aria-label="Context Packet">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7 5.5H5a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h7.5a2 2 0 0 0 2-2v-2"/><path d="M9.5 10.5 16.5 3.5m0 0h-4.5m4.5 0V8"/>
+          </svg>
+        </button>
         <button id="btn-keys" type="button" class="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="10" cy="10" r="7.2"/><path d="M8.2 7.8a1.9 1.9 0 0 1 3.7.6c0 1.3-1.9 1.7-1.9 3"/><circle cx="10" cy="14" r=".7" fill="currentColor"/>
@@ -432,17 +437,25 @@
         <div class="agent-top">
           <div class="agent-providers" id="agent-providers"></div>
           <div class="agent-bar-row">
-            <div class="mini-seg" id="agent-mode">
-              <button type="button" data-amode="edit" class="on" title="Agent edits CAD scripts and re-exports live">Edit</button>
-              <button type="button" data-amode="plan" title="Read-only design analysis and plan">Plan</button>
-            </div>
-            <button id="agent-copy-ctx" type="button" class="mini-btn" title="Copy part + open pins prompt for any external agent">Copy Context</button>
-            <button id="agent-new" type="button" class="mini-btn" title="Start a fresh agent conversation">New</button>
+            <button id="agent-open-handoff" type="button" class="ctx-launch-btn" title="Open Cross-Agent Context Packet & Handoff Studio (H)">
+              <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6.5 4.5H4.5a1.8 1.8 0 0 0-1.8 1.8v7.2a1.8 1.8 0 0 0 1.8 1.8h7.2a1.8 1.8 0 0 0 1.8-1.8v-2"/>
+                <path d="M9 9l6-6m0 0h-4m4 0v4"/>
+              </svg>
+              <span>Context Packet</span>
+              <span id="ctx-badge" class="ctx-badge"></span>
+            </button>
+            <button id="agent-copy-ctx" type="button" class="mini-btn" title="Copy full Handoff Markdown to clipboard">Copy</button>
+            <button id="agent-new" type="button" class="mini-btn" title="Start a fresh chat (keeps design constraints)">New</button>
           </div>
-          <label class="agent-ctx-pill">
+          <label class="agent-ctx-pill" title="Include live geometry, pins, measurements, git state & constraints on new turns">
             <input id="agent-attach-ctx" type="checkbox" checked />
-            <span id="agent-ctx-summary">Attach current part & open pins</span>
+            <span id="agent-ctx-summary">Attach current part &amp; context packet</span>
           </label>
+          <div id="handoff-banner" class="handoff-banner" hidden>
+            <span id="handoff-banner-text"></span>
+            <button id="handoff-banner-open" type="button" class="mini-btn on">Inspect</button>
+          </div>
         </div>
 
         <div id="agent-feed" class="agent-feed">
@@ -522,7 +535,79 @@
           <div class="key-row"><kbd>E</kbd><span>Toggle explode dock</span></div>
           <div class="key-row"><kbd>G</kbd><span>Toggle crease edge overlay</span></div>
           <div class="key-row"><kbd>B</kbd><span>Toggle light / dark stage</span></div>
+          <div class="key-row"><kbd>H</kbd><span>Open Context Packet &amp; Handoff</span></div>
           <div class="key-row"><kbd>[</kbd> / <kbd>]</kbd><span>Toggle left / right panels</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cross-Agent Context Packet & Design Handoff Studio Modal -->
+  <div id="handoff-modal" class="modal-overlay" hidden>
+    <div class="handoff-card" role="dialog" aria-modal="true" aria-label="Cross-Agent Context Packet and Handoff">
+      <div class="handoff-head">
+        <div class="handoff-title-grp">
+          <span class="handoff-icon">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 5.5H5a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h7.5a2 2 0 0 0 2-2v-2"/><path d="M9.5 10.5 16.5 3.5m0 0h-4.5m4.5 0V8"/>
+            </svg>
+          </span>
+          <div>
+            <h3>Design Handoff &amp; Context Packet</h3>
+            <div id="ho-subtitle" class="meta-text">Zero-loss cross-agent memory for switching between Antigravity, Claude Code, Codex, or external chats</div>
+          </div>
+        </div>
+        <button id="handoff-close" type="button" class="hud-close" aria-label="Close">×</button>
+      </div>
+
+      <div class="handoff-body">
+        <div class="ho-left">
+          <div class="ho-section">
+            <h4>Packet Sections</h4>
+            <div class="ho-checks" id="ho-sections">
+              <label class="ho-toggle"><input type="checkbox" data-sec="git" checked /><span>Git &amp; Matched CAD Sources</span><span id="ho-cnt-git" class="ho-cnt"></span></label>
+              <label class="ho-toggle"><input type="checkbox" data-sec="geom" checked /><span>Geometry, Bounds &amp; Measurements</span><span id="ho-cnt-geom" class="ho-cnt"></span></label>
+              <label class="ho-toggle"><input type="checkbox" data-sec="openPins" checked /><span>Open Spatial Pins</span><span id="ho-cnt-open" class="ho-cnt"></span></label>
+              <label class="ho-toggle"><input type="checkbox" data-sec="resolvedPins" checked /><span>Locked Decisions (Resolved Pins)</span><span id="ho-cnt-res" class="ho-cnt"></span></label>
+              <label class="ho-toggle"><input type="checkbox" data-sec="journal" checked /><span>Cross-Agent Session Journal</span><span id="ho-cnt-journal" class="ho-cnt"></span></label>
+              <label class="ho-toggle"><input type="checkbox" data-sec="snapshot" /><span>Viewport PNG Snapshot (opt-in for visual aesthetics)</span></label>
+            </div>
+          </div>
+
+          <div class="ho-section">
+            <div class="ho-sec-head">
+              <h4>Pinned Design Constraints</h4>
+              <span class="meta-text">Saved per part</span>
+            </div>
+            <div id="ho-constraints" class="ho-constraints"></div>
+            <form id="ho-constraint-form" class="ho-add-row">
+              <input id="ho-constraint-input" type="text" placeholder="Add rule (e.g. RS03 M4 bolt circle 54mm) &amp; Enter" />
+              <button type="submit" class="mini-btn">Add</button>
+            </form>
+          </div>
+
+          <div class="ho-section">
+            <h4>Next Goal / Handoff Note (optional)</h4>
+            <textarea id="ho-goal" rows="2" placeholder="What should the next agent focus on immediately?"></textarea>
+          </div>
+        </div>
+
+        <div class="ho-right">
+          <div class="ho-preview-head">
+            <span class="ho-prev-title">Portable Handoff Brief (Markdown)</span>
+            <span id="ho-tokens" class="ho-tokens">~0 tokens</span>
+            <button id="ho-refresh" type="button" class="mini-btn" title="Re-scan git status & source files">Refresh</button>
+          </div>
+          <pre id="ho-preview" class="ho-preview"></pre>
+        </div>
+      </div>
+
+      <div class="handoff-foot">
+        <span id="ho-saved-note" class="meta-text">Writes to .tandemcad/handoff/ (gitignored, readable by any CLI agent)</span>
+        <div class="composer-acts">
+          <button id="ho-save-disk" type="button" class="btn-subtle">Save HANDOFF.md</button>
+          <button id="ho-copy" type="button" class="btn-subtle">Copy Markdown</button>
+          <button id="ho-dispatch" type="button" class="btn-primary">Hand Off to Agent</button>
         </div>
       </div>
     </div>

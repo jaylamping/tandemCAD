@@ -116,6 +116,7 @@ let lastSectionAxis: 'x' | 'y' | 'z' = 'z';
 let sectionFlip = false;
 let explodeMode: ExplodeMode = 'radial';
 let activeCheck: Check | '' = '';
+let lastCheckReport: { kind: Check; text: string } | null = null;
 
 const author = () => localStorage.getItem('review:author') || 'Joey';
 
@@ -658,6 +659,7 @@ async function openBuffer(
   renderComments();
   renderRegionPills();
   renderModelList();
+  void fetchWorkspaceContext();
   updateAgentContextSummary();
   hideLoading();
 
@@ -1217,6 +1219,7 @@ viewer.onPick = (hit) => {
 
 viewer.onMeasure = (t) => {
   $('#meas-msg').textContent = t ?? (viewer.measure.kind === 'angle' ? 'Tap two faces' : 'Tap two points');
+  updateAgentContextSummary();
 };
 for (const b of $$<HTMLButtonElement>('#meas-kind button')) {
   b.onclick = () => {
@@ -1877,9 +1880,11 @@ async function setActiveCheck(k: Check | '', runNow = true) {
   activeCheck = k;
   syncChecksUI();
   if (!k) {
+    lastCheckReport = null;
     checks.clear();
     $('#chk-progress').hidden = true;
     $('#chk-msg').textContent = 'Select a print check to analyze visible bodies.';
+    updateAgentContextSummary();
     return;
   }
   if (runNow) await runCheck();
@@ -1897,8 +1902,10 @@ async function runCheck() {
       $('#chk-progress-bar').style.width = `${Math.max(8, Math.round(f * 100))}%`;
       $('#chk-msg').textContent = `Computing… ${Math.round(f * 100)}%`;
     });
+    lastCheckReport = { kind: k, text: rep.text };
     $('#chk-progress').hidden = true;
     $('#chk-msg').textContent = rep.text;
+    updateAgentContextSummary();
   } catch (e) {
     $('#chk-progress').hidden = true;
     if (!(e instanceof CancelledError)) $('#chk-msg').textContent = (e as Error).message;
@@ -1978,6 +1985,10 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (k === 'escape') {
+    if (!$('#handoff-modal').hidden) {
+      $('#handoff-modal').hidden = true;
+      return;
+    }
     if (!shortcutsModal.hidden) {
       shortcutsModal.hidden = true;
       return;
@@ -2002,6 +2013,7 @@ document.addEventListener('keydown', (e) => {
   else if (k === 'g') toggleEdges();
   else if (k === 'w') toggleWire();
   else if (k === 'b') toggleStageTheme();
+  else if (k === 'h') void openHandoffModal();
   else if (k === '[') $('#toggle-left').click();
   else if (k === ']') $('#toggle-right').click();
   else if (k === 'j' || e.key === 'ArrowDown') {
@@ -2205,14 +2217,71 @@ function startLiveWatch() {
   void loop();
 }
 
-// ---------- live Agent Studio (Antigravity / Claude Code / Codex) ----------
+// ---------- live Agent Studio & Cross-Agent Design Handoff ----------
 type AgentProvider = { id: 'agy' | 'claude' | 'codex'; name: string; binary: string; available: boolean; version?: string };
+type JournalEntry = { id: string; provider: string; prompt: string; summary: string; tools: string[]; at: string; rev?: string };
+type WorkspaceContext = {
+  rootName: string;
+  modelPath: string | null;
+  git: { branch: string; head: string; recentCommits: string[]; dirtyFiles: string[] } | null;
+  relatedSources: string[];
+  handoff: { constraints: string[]; journal: JournalEntry[] };
+};
+
 let agentProviders: AgentProvider[] = [];
 let selectedProvider: 'agy' | 'claude' | 'codex' | null = null;
-let agentMode: 'edit' | 'plan' = 'edit';
+let handoffArmedForSwitch = false;
 const agentSessions: Record<string, string> = {};
 let agentRunning = false;
 let agentAbort: AbortController | null = null;
+
+let workspaceCtx: WorkspaceContext | null = null;
+const handoffOpts = {
+  git: true,
+  geom: true,
+  openPins: true,
+  resolvedPins: true,
+  journal: true,
+  snapshot: false,
+};
+
+function providerNameOf(id: string | null): string {
+  return agentProviders.find((p) => p.id === id)?.name || id || 'Agent';
+}
+
+async function fetchWorkspaceContext() {
+  if (desktop.isDesktop || !workspaceStore || !current) return;
+  try {
+    const res = await fetch(apiUrl(`api/workspace/context?path=${encodeURIComponent(current.path)}`), {
+      headers: apiHeaders(),
+    });
+    if (!res.ok) return;
+    workspaceCtx = await res.json();
+    updateAgentContextSummary();
+    if (!$('#handoff-modal').hidden) renderHandoffModal();
+  } catch {
+    /* ignore */
+  }
+}
+
+async function persistHandoffToWorkspace(opts?: { writeMarkdown?: boolean; writeSnapshot?: boolean }): Promise<{ markdownPath?: string; snapshotPath?: string } | null> {
+  if (desktop.isDesktop || !workspaceStore || !current) return null;
+  const constraints = workspaceCtx?.handoff.constraints ?? [];
+  const journal = workspaceCtx?.handoff.journal ?? [];
+  const markdown = opts?.writeMarkdown ? compileHandoffMarkdown($<HTMLTextAreaElement>('#ho-goal').value.trim()) : undefined;
+  const snapshotDataUrl = opts?.writeSnapshot && handoffOpts.snapshot ? viewer.screenshot() : undefined;
+  try {
+    const res = await fetch(apiUrl(`api/workspace/handoff?path=${encodeURIComponent(current.path)}`), {
+      method: 'PUT',
+      headers: { ...apiHeaders(), 'content-type': 'application/json' },
+      body: JSON.stringify({ constraints, journal, markdown, snapshotDataUrl }),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
 
 function renderAgentProviders() {
   const wrap = $('#agent-providers');
@@ -2229,10 +2298,34 @@ function renderAgentProviders() {
     b.dataset.tip = p.available ? `${p.name} (${p.version || p.binary})` : `${p.binary} CLI not found on host`;
     b.innerHTML = `<span class="prov-dot"></span><span>${esc(p.name)}</span>`;
     b.onclick = () => {
+      if (selectedProvider === p.id) return;
+      const prev = selectedProvider;
       selectedProvider = p.id;
+      const hasHistory =
+        (workspaceCtx?.handoff.journal.length ?? 0) > 0 ||
+        (current?.doc.comments.length ?? 0) > 0 ||
+        viewer.measure.count > 0 ||
+        (workspaceCtx?.handoff.constraints.length ?? 0) > 0;
+      if (prev && hasHistory) {
+        handoffArmedForSwitch = true;
+        $('#handoff-banner-text').textContent = `Handoff armed: ${providerNameOf(prev)} → ${p.name} · Context Packet will sync on next turn`;
+        $('#handoff-banner').hidden = false;
+      }
       renderAgentProviders();
+      updateHandoffDispatchLabel();
     };
     wrap.appendChild(b);
+  }
+  updateHandoffDispatchLabel();
+}
+
+function updateHandoffDispatchLabel() {
+  const btn = $('#ho-dispatch');
+  if (selectedProvider) {
+    btn.textContent = `Hand Off to ${providerNameOf(selectedProvider)}`;
+    btn.hidden = false;
+  } else {
+    btn.hidden = true;
   }
 }
 
@@ -2251,46 +2344,297 @@ async function initAgentProviders() {
   }
 }
 
+function contextItemCount(): number {
+  let n = 0;
+  if (current) n += 1;
+  n += current?.doc.comments.filter((c) => !isClosed(c)).length ?? 0;
+  n += viewer.measure.count;
+  n += workspaceCtx?.handoff.constraints.length ?? 0;
+  n += workspaceCtx?.handoff.journal.length ?? 0;
+  return n;
+}
+
 function updateAgentContextSummary() {
   const el = $('#agent-ctx-summary');
+  const badge = $('#ctx-badge');
+  const cnt = contextItemCount();
+  badge.textContent = cnt > 0 ? String(cnt) : '';
   if (!current) {
     el.textContent = 'No active part loaded';
     return;
   }
   const openN = current.doc.comments.filter((c) => !isClosed(c)).length;
-  const name = current.entry ? current.entry.displayName : humanizeToken(current.title);
-  el.textContent = `${name}${openN > 0 ? ` · ${openN} open pin${openN === 1 ? '' : 's'}` : ''}`;
+  const measN = viewer.measure.count;
+  const rulesN = workspaceCtx?.handoff.constraints.length ?? 0;
+  const parts = [current.entry ? current.entry.displayName : humanizeToken(current.title)];
+  if (openN > 0) parts.push(`${openN} pin${openN === 1 ? '' : 's'}`);
+  if (measN > 0) parts.push(`${measN} meas`);
+  if (rulesN > 0) parts.push(`${rulesN} rule${rulesN === 1 ? '' : 's'}`);
+  el.textContent = parts.join(' · ');
+}
+
+function compileHandoffMarkdown(goal = '', opts = handoffOpts): string {
+  const lines: string[] = [];
+  const name = current ? (current.entry ? current.entry.displayName : humanizeToken(current.title)) : 'Workspace';
+  lines.push(`# TandemCAD Design Handoff — ${name}`);
+  lines.push('');
+
+  if (current) {
+    lines.push(`## Active Model`);
+    lines.push(`- **File:** \`${current.path}\``);
+    const siblingPaths = current.entry?.all.filter((r) => !r.isLfsPointer && r.path !== current!.path).map((r) => `\`${r.path}\``) ?? [];
+    if (siblingPaths.length) lines.push(`- **Sibling CAD exports:** ${siblingPaths.join(', ')}`);
+    lines.push(`- **Revision SHA:** \`${current.sha.slice(0, 12)}\`${revHistory.length > 1 ? ` (${revHistory.map((r) => r.label).join(' → ')})` : ''}`);
+    lines.push(`- **Review JSON (Schema 2):** \`.tandemcad/reviews/${current.path}.json\` (agents may set \`claimed\` / \`proposed\` / \`suggested\` and add \`thread\` replies; never set \`fixed\`)`);
+    if (opts.snapshot) {
+      lines.push(`- **Viewport Snapshot (opt-in):** \`.tandemcad/handoff/view.png\``);
+    }
+    lines.push('');
+  }
+
+  const constraints = workspaceCtx?.handoff.constraints ?? [];
+  if (constraints.length) {
+    lines.push(`## Pinned Design Constraints (Do Not Violate)`);
+    for (const r of constraints) lines.push(`- ${r}`);
+    lines.push('');
+  }
+
+  if (opts.git && workspaceCtx) {
+    lines.push(`## Workspace & CAD Source Map`);
+    if (workspaceCtx.git) {
+      lines.push(`- **Repo:** \`${workspaceCtx.rootName}\` on branch \`${workspaceCtx.git.branch}\``);
+      if (workspaceCtx.git.head) lines.push(`- **HEAD:** \`${workspaceCtx.git.head}\``);
+      if (workspaceCtx.git.dirtyFiles.length) {
+        lines.push(`- **Uncommitted changes:**`);
+        for (const df of workspaceCtx.git.dirtyFiles.slice(0, 12)) lines.push(`  - \`${df}\``);
+      }
+      if (workspaceCtx.git.recentCommits.length > 1) {
+        lines.push(`- **Recent commits:**`);
+        for (const cm of workspaceCtx.git.recentCommits.slice(0, 4)) lines.push(`  - \`${cm}\``);
+      }
+    }
+    if (workspaceCtx.relatedSources.length) {
+      lines.push(`- **Likely CAD source files for this part:**`);
+      for (const s of workspaceCtx.relatedSources) lines.push(`  - \`${s}\``);
+    }
+    lines.push('');
+  }
+
+  if (opts.geom && current && viewer.model) {
+    const st = viewer.stats();
+    const meas = viewer.measure.entries();
+    // Exact part-local CAD coordinate box (unshifted, in CAD mm frame)
+    const cadBox = new THREE.Box3();
+    for (const m of viewer.meshes) {
+      if (!m.visible || m.userData.kind === 'modifier') continue;
+      m.geometry.computeBoundingBox();
+      if (m.geometry.boundingBox) cadBox.union(m.geometry.boundingBox);
+    }
+    lines.push(`## Exact 3D Geometry & Inspection Telemetry`);
+    lines.push(`- **Size (mm):** ${st.size[0].toFixed(2)} × ${st.size[1].toFixed(2)} × ${st.size[2].toFixed(2)} mm`);
+    if (!cadBox.isEmpty()) {
+      const f = (n: number) => n.toFixed(2);
+      lines.push(`- **CAD Local Extents (mm):** X [${f(cadBox.min.x)}, ${f(cadBox.max.x)}] · Y [${f(cadBox.min.y)}, ${f(cadBox.max.y)}] · Z [${f(cadBox.min.z)}, ${f(cadBox.max.z)}]`);
+    }
+    if (st.volumeCm3 > 0.05) {
+      lines.push(`- **Volume / Mass:** ${st.volumeCm3.toFixed(1)} cm³ (~${Math.round(st.petgGrams)} g solid PETG) · ${st.tris.toLocaleString('en-US')} tris · ${st.bodies} ${st.bodies === 1 ? 'body' : 'bodies'}`);
+    }
+    if (viewer.meshes.length > 1) {
+      lines.push(`- **Bodies:** ${viewer.meshes.map((m) => `\`${m.userData.part}\``).slice(0, 12).join(', ')}`);
+    }
+    if (meas.length) {
+      lines.push(`- **Active 3D Measurements (taken by reviewer):**`);
+      for (const m of meas) lines.push(`  - [${m.kind}] ${m.text}`);
+    }
+    if (lastCheckReport) {
+      lines.push(`- **Active Print Check (${lastCheckReport.kind}):** ${lastCheckReport.text}`);
+    }
+    lines.push('');
+  }
+
+  if (opts.openPins && current) {
+    const openPins = current.doc.comments.filter((c) => !isClosed(c));
+    if (openPins.length) {
+      lines.push(`## Open Spatial Review Pins (${openPins.length})`);
+      openPins.forEach((c, idx) => {
+        lines.push(`${idx + 1}. **[${c.severity.toUpperCase()} · ${c.status}]** \`id=${c.id}\` on \`${c.part}\` at \`[${c.anchor.p.join(', ')}]\` mm (normal \`[${c.anchor.n.join(', ')}]\`)`);
+        lines.push(`   - Issue: ${c.text}`);
+        if (c.fix) lines.push(`   - Suggested fix: ${c.fix}`);
+        if (c.proposal?.note) lines.push(`   - Latest proposal (${c.proposal.by}): ${c.proposal.note}`);
+        if (c.thread?.length) {
+          const last = c.thread[c.thread.length - 1];
+          lines.push(`   - Latest reply (${last.by}): ${last.text}`);
+        }
+      });
+      lines.push('');
+    }
+  }
+
+  if (opts.resolvedPins && current) {
+    const closedPins = current.doc.comments.filter((c) => isClosed(c)).slice(-10);
+    if (closedPins.length) {
+      lines.push(`## Locked Decisions — Already Resolved (Do Not Regress)`);
+      for (const c of closedPins) {
+        lines.push(`- **${c.status.toUpperCase()}** on \`${c.part}\` (\`[${c.anchor.p.join(', ')}]\`): ${c.text}${c.resolved?.note ? ` → *Resolution: ${c.resolved.note}*` : ''}`);
+      }
+      lines.push('');
+    }
+  }
+
+  if (opts.journal && workspaceCtx?.handoff.journal.length) {
+    const recent = workspaceCtx.handoff.journal.slice(-6);
+    lines.push(`## Cross-Agent Session Journal (Recent Work Already Completed)`);
+    for (const j of recent) {
+      lines.push(`- **${j.provider}** (${fmtRelative(j.at)}): asked *"${j.prompt.slice(0, 110)}"*`);
+      if (j.tools.length) lines.push(`  - Actions: ${j.tools.slice(0, 5).join(' · ')}`);
+      if (j.summary) lines.push(`  - Outcome: ${j.summary.slice(0, 220)}`);
+    }
+    lines.push('');
+  }
+
+  if (current) {
+    lines.push(`## Live Iteration Loop`);
+    lines.push(`Re-export modified geometry in place at \`${current.path}\` — TandemCAD Studio watches the workspace and will hot-reload the 3D viewport live with automatic Revision Diff.`);
+  }
+
+  if (goal.trim()) {
+    lines.push('', `## Immediate Next Request`, goal.trim());
+  }
+  return lines.join('\n').trim();
 }
 
 function buildAgentPrompt(userRequest: string, includeContext: boolean): string {
   if (!includeContext || !current) return userRequest;
-  const st = viewer.stats();
-  const openPins = current.doc.comments.filter((c) => !isClosed(c));
-  const lines: string[] = [
-    `[TandemCAD Studio Context]`,
-    `- Active model: ${current.path} (rev ${current.sha.slice(0, 12)})`,
-    `- Bounding box: ${st.size[0].toFixed(1)} x ${st.size[1].toFixed(1)} x ${st.size[2].toFixed(1)} mm (${st.volumeCm3.toFixed(1)} cm³, ~${Math.round(st.petgGrams)} g PETG)`,
-    `- Review file: .tandemcad/reviews/${current.path}.json (Schema 2; never set status="fixed", use "claimed"/"proposed" and thread replies)`,
-  ];
-  if (openPins.length) {
-    lines.push(`- Open review pins (${openPins.length}):`);
-    openPins.forEach((c, idx) => {
-      lines.push(
-        `  ${idx + 1}. [${c.severity.toUpperCase()} id=${c.id}] part="${c.part}" anchor_mm=[${c.anchor.p.join(', ')}] normal=[${c.anchor.n.join(', ')}]: ${c.text}${c.fix ? ` | Suggested fix: ${c.fix}` : ''}`,
-      );
-    });
-  } else {
-    lines.push(`- Open review pins: none`);
-  }
-  lines.push(
-    ``,
-    `When you modify geometry, re-export the updated file in place at ${current.path} so TandemCAD Studio hot-reloads it live in the 3D viewport.`,
-    ``,
-    `User request:`,
-    userRequest,
-  );
-  return lines.join('\n');
+  return compileHandoffMarkdown(userRequest, handoffOpts);
 }
+
+// ---------- Context Packet & Handoff Modal Controller ----------
+const handoffModal = $('#handoff-modal');
+
+function renderHandoffConstraints() {
+  const wrap = $('#ho-constraints');
+  const rules = workspaceCtx?.handoff.constraints ?? [];
+  wrap.innerHTML = '';
+  if (!rules.length) {
+    wrap.innerHTML = `<span class="meta-text">No pinned constraints yet — add key dimensions or print rules below.</span>`;
+    return;
+  }
+  rules.forEach((rule, idx) => {
+    const pill = document.createElement('span');
+    pill.className = 'ho-rule';
+    pill.innerHTML = `<span title="${esc(rule)}">${esc(rule)}</span><button type="button" aria-label="Remove constraint">×</button>`;
+    pill.querySelector('button')!.onclick = async () => {
+      if (!workspaceCtx) return;
+      workspaceCtx.handoff.constraints.splice(idx, 1);
+      renderHandoffModal();
+      updateAgentContextSummary();
+      await persistHandoffToWorkspace();
+    };
+    wrap.appendChild(pill);
+  });
+}
+
+function renderHandoffModal() {
+  const openN = current?.doc.comments.filter((c) => !isClosed(c)).length ?? 0;
+  const resN = current?.doc.comments.filter((c) => isClosed(c)).length ?? 0;
+  const measN = viewer.measure.count;
+  const srcN = workspaceCtx?.relatedSources.length ?? 0;
+  const jrN = workspaceCtx?.handoff.journal.length ?? 0;
+
+  $('#ho-cnt-git').textContent = workspaceCtx?.git ? `${workspaceCtx.git.branch}${srcN ? ` · ${srcN} src` : ''}` : srcN ? `${srcN} src` : '';
+  $('#ho-cnt-geom').textContent = measN ? `${measN} meas` : current ? 'live' : '';
+  $('#ho-cnt-open').textContent = openN ? String(openN) : '0';
+  $('#ho-cnt-res').textContent = resN ? String(resN) : '0';
+  $('#ho-cnt-journal').textContent = jrN ? `${jrN} turn${jrN === 1 ? '' : 's'}` : '0';
+
+  renderHandoffConstraints();
+  const md = compileHandoffMarkdown($<HTMLTextAreaElement>('#ho-goal').value.trim());
+  $('#ho-preview').textContent = md;
+  const estTokens = Math.max(1, Math.ceil(md.length / 4));
+  $('#ho-tokens').textContent = `~${estTokens.toLocaleString('en-US')} tokens · ${(md.length / 1024).toFixed(1)} KB`;
+  $('#ho-save-disk').textContent = handoffOpts.snapshot ? 'Save HANDOFF.md + PNG' : 'Save HANDOFF.md';
+  updateHandoffDispatchLabel();
+}
+
+async function openHandoffModal() {
+  handoffModal.hidden = false;
+  renderHandoffModal();
+  await fetchWorkspaceContext();
+  renderHandoffModal();
+}
+
+$('#btn-handoff').onclick = () => void openHandoffModal();
+$('#agent-open-handoff').onclick = () => void openHandoffModal();
+$('#handoff-banner-open').onclick = () => void openHandoffModal();
+$('#handoff-close').onclick = () => (handoffModal.hidden = true);
+handoffModal.onclick = (e) => {
+  if (e.target === handoffModal) handoffModal.hidden = true;
+};
+
+for (const cb of $$<HTMLInputElement>('#ho-sections input[type="checkbox"]')) {
+  cb.onchange = () => {
+    const sec = cb.dataset.sec as keyof typeof handoffOpts;
+    if (sec in handoffOpts) handoffOpts[sec] = cb.checked;
+    renderHandoffModal();
+  };
+}
+$('#ho-goal').oninput = renderHandoffModal;
+$('#ho-refresh').onclick = async () => {
+  await fetchWorkspaceContext();
+  renderHandoffModal();
+  toast('Refreshed git & workspace context', 'info', undefined, 1800);
+};
+
+$<HTMLFormElement>('#ho-constraint-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const inp = $<HTMLInputElement>('#ho-constraint-input');
+  const val = inp.value.trim();
+  if (!val) return;
+  inp.value = '';
+  if (!workspaceCtx) {
+    workspaceCtx = { rootName: '', modelPath: current?.path ?? null, git: null, relatedSources: [], handoff: { constraints: [], journal: [] } };
+  }
+  workspaceCtx.handoff.constraints.push(val);
+  renderHandoffModal();
+  updateAgentContextSummary();
+  await persistHandoffToWorkspace();
+};
+
+$('#ho-copy').onclick = async () => {
+  const md = compileHandoffMarkdown($<HTMLTextAreaElement>('#ho-goal').value.trim());
+  await navigator.clipboard?.writeText(md).catch(() => {});
+  toast(`Copied Design Handoff (~${Math.ceil(md.length / 4)} tokens)`, 'ok', undefined, 2600);
+};
+
+$('#ho-save-disk').onclick = async () => {
+  const saved = await persistHandoffToWorkspace({ writeMarkdown: true, writeSnapshot: handoffOpts.snapshot });
+  if (saved?.markdownPath) {
+    toast(
+      `Saved ${saved.markdownPath}${saved.snapshotPath ? ' + view.png' : ''}`,
+      'ok',
+      {
+        label: 'Copy path',
+        onClick: () => {
+          navigator.clipboard?.writeText(`Read ${saved.markdownPath}${saved.snapshotPath ? ` and inspect ${saved.snapshotPath}` : ''}`).catch(() => {});
+        },
+      },
+      5000,
+    );
+  } else {
+    toast('Start in workspace mode to save .tandemcad/handoff/', 'warn');
+  }
+};
+
+$('#ho-dispatch').onclick = async () => {
+  const goal = $<HTMLTextAreaElement>('#ho-goal').value.trim() || 'Review the Design Handoff above, confirm you understand all constraints & open pins, and proceed with the next edits.';
+  await persistHandoffToWorkspace({ writeMarkdown: true, writeSnapshot: handoffOpts.snapshot });
+  handoffModal.hidden = true;
+  setRightTab('agent');
+  openRightPanel();
+  if (selectedProvider) delete agentSessions[selectedProvider]; // fresh handoff session on target agent!
+  handoffArmedForSwitch = true;
+  void runAgentPrompt(goal, true);
+};
 
 function formatAgentProse(raw: string): string {
   return esc(raw)
@@ -2317,18 +2661,27 @@ function appendAgentModelEvent(partName: string, revLabel: string) {
   feed.scrollTop = feed.scrollHeight;
 }
 
-async function runAgentPrompt(userText: string) {
+async function runAgentPrompt(userText: string, forceHandoff = false) {
   const trimmed = userText.trim();
   if (!trimmed || agentRunning) return;
   if (!selectedProvider) {
-    toast('No local agent CLI detected (install agy, claude, or codex) — use Copy Context instead', 'warn', undefined, 5000);
+    toast('No local agent CLI detected — open Context Packet (H) to copy or save HANDOFF.md', 'warn', undefined, 5000);
     return;
   }
 
-  const includeCtx = $<HTMLInputElement>('#agent-attach-ctx').checked;
-  const fullPrompt = buildAgentPrompt(trimmed, includeCtx);
   const prov = selectedProvider;
-  const provLabel = agentProviders.find((p) => p.id === prov)?.name || prov;
+  const provLabel = providerNameOf(prov);
+  const attachChecked = $<HTMLInputElement>('#agent-attach-ctx').checked;
+  const isNewSession = !agentSessions[prov];
+  const includeFullContext = forceHandoff || handoffArmedForSwitch || (attachChecked && isNewSession);
+
+  if (includeFullContext && current && workspaceStore) {
+    // Save fresh viewport PNG + HANDOFF.md so the CLI agent can visually inspect view.png too!
+    await persistHandoffToWorkspace({ writeMarkdown: true, writeSnapshot: handoffOpts.snapshot });
+  }
+  const fullPrompt = buildAgentPrompt(trimmed, includeFullContext);
+  handoffArmedForSwitch = false;
+  $('#handoff-banner').hidden = true;
 
   const feed = $('#agent-feed');
   feed.querySelector('.agent-welcome')?.remove();
@@ -2342,7 +2695,7 @@ async function runAgentPrompt(userText: string) {
   // Live streaming bot card
   const bEl = document.createElement('div');
   bEl.className = 'ag-msg bot';
-  bEl.innerHTML = `<div class="ag-head"><span class="ag-prov">${esc(provLabel)}</span><span class="ag-timer">Running…</span></div>
+  bEl.innerHTML = `<div class="ag-head"><span class="ag-prov">${esc(provLabel)}${includeFullContext ? ' · Handoff synced' : ''}</span><span class="ag-timer">Running…</span></div>
     <div class="ag-tools"></div>
     <div class="ag-text"></div>`;
   feed.appendChild(bEl);
@@ -2352,6 +2705,7 @@ async function runAgentPrompt(userText: string) {
   const toolsEl = bEl.querySelector<HTMLElement>('.ag-tools')!;
   const textEl = bEl.querySelector<HTMLElement>('.ag-text')!;
   let accText = '';
+  const toolLog: string[] = [];
 
   agentRunning = true;
   agentAbort = new AbortController();
@@ -2373,7 +2727,7 @@ async function runAgentPrompt(userText: string) {
       body: JSON.stringify({
         provider: prov,
         prompt: fullPrompt,
-        mode: agentMode,
+        mode: 'edit',
         sessionId: agentSessions[prov],
       }),
       signal: agentAbort.signal,
@@ -2393,9 +2747,12 @@ async function runAgentPrompt(userText: string) {
         textEl.innerHTML = formatAgentProse(accText);
         feed.scrollTop = feed.scrollHeight;
       } else if (event === 'tool') {
+        const tName = String(data?.name || 'Tool');
+        const tDetail = String(data?.detail || '');
+        toolLog.push(tDetail ? `${tName}(${tDetail.slice(0, 48)})` : tName);
         const chip = document.createElement('div');
         chip.className = 'ag-tool';
-        chip.innerHTML = `<span class="ag-tool-name">${esc(String(data?.name || 'Tool'))}</span><span class="ag-tool-detail">${esc(String(data?.detail || ''))}</span>`;
+        chip.innerHTML = `<span class="ag-tool-name">${esc(tName)}</span><span class="ag-tool-detail">${esc(tDetail)}</span>`;
         toolsEl.appendChild(chip);
         feed.scrollTop = feed.scrollHeight;
       } else if (event === 'error' && data?.message) {
@@ -2410,6 +2767,25 @@ async function runAgentPrompt(userText: string) {
         timerEl.textContent = data?.ok ? `Done · ${secs}s` : `Exited ${data?.code ?? 1} · ${secs}s`;
       }
     });
+
+    // Record compressed turn into shared cross-agent Design Journal so switching agents never loses momentum!
+    if (accText.trim() || toolLog.length) {
+      if (!workspaceCtx) {
+        workspaceCtx = { rootName: '', modelPath: current?.path ?? null, git: null, relatedSources: [], handoff: { constraints: [], journal: [] } };
+      }
+      const cleanSummary = accText.replace(/\s+/g, ' ').trim().slice(0, 260);
+      workspaceCtx.handoff.journal.push({
+        id: newId(),
+        provider: provLabel,
+        prompt: trimmed.slice(0, 140),
+        summary: cleanSummary,
+        tools: toolLog.slice(-6),
+        at: new Date().toISOString(),
+        rev: current?.sha.slice(0, 8),
+      });
+      await persistHandoffToWorkspace({ writeMarkdown: true });
+      await fetchWorkspaceContext();
+    }
   } catch (err) {
     if ((err as Error)?.name === 'AbortError') {
       timerEl.textContent = 'Stopped';
@@ -2429,20 +2805,15 @@ async function runAgentPrompt(userText: string) {
     $('#tab-agent-dot').hidden = true;
     $('#agent-status-text').textContent = 'Ready · live hot-reload armed';
     renderAgentProviders();
+    updateAgentContextSummary();
   }
 }
 
-for (const b of $$<HTMLButtonElement>('#agent-mode button')) {
-  b.onclick = () => {
-    agentMode = b.dataset.amode as 'edit' | 'plan';
-    for (const o of $$<HTMLButtonElement>('#agent-mode button')) o.classList.toggle('on', o === b);
-  };
-}
-
 $('#agent-copy-ctx').onclick = async () => {
-  const prompt = buildAgentPrompt('Please address the open review pins above and re-export the updated CAD file.', true);
-  await navigator.clipboard?.writeText(prompt).catch(() => {});
-  toast('Copied part + pin context to clipboard', 'ok', undefined, 2600);
+  await fetchWorkspaceContext();
+  const md = compileHandoffMarkdown('');
+  await navigator.clipboard?.writeText(md).catch(() => {});
+  toast(`Copied Handoff Packet (~${Math.ceil(md.length / 4)} tokens)`, 'ok', undefined, 2600);
 };
 
 function bindQuickChips() {
@@ -2452,9 +2823,7 @@ function bindQuickChips() {
       if (q === 'fix-pins') {
         void runAgentPrompt('Claim and address all open review pins on this part, rebuild and re-export the updated STL/STEP in place, and mark each pin proposed with a summary.');
       } else if (q === 'inspect') {
-        agentMode = 'plan';
-        for (const o of $$<HTMLButtonElement>('#agent-mode button')) o.classList.toggle('on', o.dataset.amode === 'plan');
-        void runAgentPrompt('Audit the CAD script for this part for printability, fastener clearances, thin walls, and overhang risks, and summarize concrete fixes.');
+        void runAgentPrompt('Audit the CAD script for this part for printability, fastener clearances, thin walls, and overhang risks, and summarize concrete fixes without modifying files yet.');
       } else if (q === 'chamfer') {
         void runAgentPrompt('Add clean 0.6 mm lead-in chamfers on exposed mating/fastener edges of this part, verify geometry is watertight, and re-export in place.');
       }
@@ -2464,13 +2833,15 @@ function bindQuickChips() {
 
 $('#agent-new').onclick = () => {
   if (selectedProvider) delete agentSessions[selectedProvider];
+  handoffArmedForSwitch = false;
+  $('#handoff-banner').hidden = true;
   agentInput.value = '';
   resizeAgentInput();
   const feed = $('#agent-feed');
   feed.innerHTML = `<div class="agent-welcome">
     <div class="aw-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 14.6 9.4 21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3Z"/></svg></div>
     <strong>Fresh agent session ready</strong>
-    <p>Ask for CAD edits, tolerance fixes, or printability checks. Re-exported files stream live into the viewport.</p>
+    <p>Pinned constraints &amp; review history stay synced automatically. Open <b>Context Packet (H)</b> to inspect or hand off to any external chat.</p>
     <div class="agent-quick-chips" id="agent-quick">
       <button type="button" data-q="fix-pins">Fix open pins &amp; re-export</button>
       <button type="button" data-q="inspect">Audit tolerances &amp; printability</button>
@@ -2479,7 +2850,7 @@ $('#agent-new').onclick = () => {
   </div>`;
   bindQuickChips();
   agentInput.focus();
-  toast('Started new agent session', 'info', undefined, 1800);
+  toast('Started fresh chat (design context preserved)', 'info', undefined, 2000);
 };
 
 $('#agent-stop').onclick = async () => {
