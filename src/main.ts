@@ -3,17 +3,36 @@ import { Viewer, Hit, Mode, type ExplodeMode } from './viewer';
 import { loadModel, sha256, setNativeStepConverter } from './loaders';
 import * as desktop from './desktop';
 import { PrintChecks, CancelledError, thresholds, legend, type Check } from './checks';
-import { LocalStore, CommentStore, ReviewDoc, ReviewComment, Severity, newId, fingerprint, mergeDocs, isClosed, upgradeDoc } from './comments';
+import { HttpWorkspaceStore, LocalStore, CommentStore, ReviewDoc, ReviewComment, Severity, newId, fingerprint, mergeDocs, isClosed, upgradeDoc } from './comments';
 
 const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector(s) as T;
 const viewer = new Viewer($('#view'));
 const checks = new PrintChecks(viewer);
-const store: CommentStore = desktop.isDesktop ? new desktop.ReviewStore() : new LocalStore();
+const localStore = new LocalStore();
+const desktopStore = desktop.isDesktop ? new desktop.ReviewStore() : null;
+let workspaceStore: HttpWorkspaceStore | null = null;
 
-type LibItem = { title: string; path: string; url: string };
+function readAndStripApiToken(): string {
+  const params = new URLSearchParams(location.hash.slice(1));
+  const fromHash = params.get('token')?.trim();
+  if (fromHash) {
+    sessionStorage.setItem('tandemcad:token', fromHash);
+    params.delete('token');
+    const rest = params.toString();
+    history.replaceState(null, '', rest ? `#${rest}` : location.pathname + location.search);
+    return fromHash;
+  }
+  return sessionStorage.getItem('tandemcad:token') || '';
+}
+const apiToken = desktop.isDesktop ? '' : readAndStripApiToken();
+const apiHeaders = (): Record<string, string> => (apiToken ? { authorization: `Bearer ${apiToken}` } : {});
+const apiUrl = (rel: string) => new URL(rel.replace(/^\//, ''), document.baseURI).toString();
+
+type LibItem = { title: string; path: string; url: string; isWorkspace?: boolean; isLfsPointer?: boolean };
 let library: LibItem[] = [];
-let current: { path: string; title: string; sha: string; doc: ReviewDoc } | null = null;
+let current: { path: string; title: string; sha: string; doc: ReviewDoc; store: CommentStore } | null = null;
 let draft: Hit | null = null;
+let draftId: string | null = null;
 let activeId: string | null = null;
 let severity: Severity = 'major';
 let fileStatus = '';
@@ -23,17 +42,24 @@ const status = (s: string) => ($('#status').textContent = s);
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 
 // ---------- loading ----------
-async function open(buf: ArrayBuffer, path: string, title = path.split(/[\\/]/).pop()!) {
+async function open(
+  buf: ArrayBuffer,
+  path: string,
+  title = path.split(/[\\/]/).pop()!,
+  serverSha?: string,
+  targetStore: CommentStore = desktopStore ?? localStore,
+) {
   status(`Loading ${title}…`);
   const t0 = performance.now();
   let loaded;
   try { loaded = await loadModel(buf, path); }
   catch (e) { status(`${title}: ${(e as Error).message}`); return; }
   const { root, upAxis, rev, note } = loaded;
-  const sha = rev ?? await sha256(buf).catch(() => 'unhashed');
-  // Live reload of the same file: the model on screen becomes the baseline the new one is compared to.
-  // Only when the bytes changed (an identical re-save must not replace the useful baseline), and
-  // from the assembled, fully visible state so the comparison is not skewed by Explode / hidden parts.
+  const sha = rev ?? serverSha ?? await sha256(buf).catch(() => 'unhashed');
+  // Load review BEFORE swapping the scene so a failed review load never leaves geometry & `current` mismatched.
+  let doc: ReviewDoc;
+  try { doc = await targetStore.load(path, sha, buf.byteLength); }
+  catch (e) { status(`${title}: ${(e as Error).message}`); return; }
   if (current?.path === path && current.sha !== sha && viewer.model) {
     const ex = $<HTMLInputElement>('#explode');
     viewer.setExplode(0);
@@ -47,9 +73,8 @@ async function open(buf: ArrayBuffer, path: string, title = path.split(/[\\/]/).
   kindSel.value = '';
   $('#chk-msg').textContent = '';
   syncChecks();
-  const doc = await store.load(path, sha, buf.byteLength);
-  current = { path, title, sha, doc };
-  draft = null; activeId = null;
+  current = { path, title, sha, doc, store: targetStore };
+  draft = null; draftId = null; activeId = null;
   ($('#explode') as HTMLInputElement).value = '0';
   ($('#sec-axis') as HTMLSelectElement).value = '';
   $('#sec-val').textContent = ''; $('#explode-val').textContent = '';
@@ -63,12 +88,18 @@ async function open(buf: ArrayBuffer, path: string, title = path.split(/[\\/]/).
 }
 
 async function openUrl(item: LibItem) {
-  const res = await fetch(item.url);
+  const res = await fetch(item.url, { headers: item.isWorkspace ? apiHeaders() : {} });
+  if (res.status === 401) return status('Workspace requires token: open with #token=<TANDEMCAD_API_TOKEN>');
   if (!res.ok) return status(`Could not fetch ${item.url} (${res.status})`);
+  const serverSha = res.headers.get('x-content-sha256') || undefined;
   const buf = await res.arrayBuffer();
-  if (new TextDecoder().decode(buf.slice(0, 40)).startsWith('version https://git-lfs')) return status(`${item.title} is a Git LFS pointer, not the file`);
-  setHash({ file: item.path });
-  await open(buf, item.path, item.title);
+  if (new TextDecoder().decode(buf.slice(0, 40)).startsWith('version https://git-lfs')) {
+    return status(`${item.path} is a Git LFS pointer — run: git lfs pull --include "${item.path}"`);
+  }
+  const existingC = new URLSearchParams(location.hash.slice(1)).get('c');
+  setHash(existingC ? { file: item.path, c: existingC } : { file: item.path });
+  const targetStore = item.isWorkspace && workspaceStore ? workspaceStore : localStore;
+  await open(buf, item.path, item.title, serverSha, targetStore);
 }
 
 function setHash(p: Record<string, string>) {
@@ -77,20 +108,46 @@ function setHash(p: Record<string, string>) {
 }
 
 async function initLibrary() {
-  try {
-    // library.local.json (gitignored) wins in dev; library.json is what a deployment ships
-    for (const f of ['library.local.json', 'library.json']) {
-      const r = await fetch(f);
-      if (r.ok && (r.headers.get('content-type') || '').includes('json')) { library = (await r.json()).items; break; }
-    }
-  } catch { library = []; }
+  let workspaceActive = false;
+  if (!desktop.isDesktop) {
+    try {
+      const wr = await fetch(apiUrl('api/workspace'), { headers: apiHeaders() });
+      if (wr.status === 401) {
+        status('Workspace auth required — reopen with #token=<TANDEMCAD_API_TOKEN> (refusing silent localStorage fallback)');
+        return;
+      }
+      if (wr.ok && (wr.headers.get('content-type') || '').includes('json')) {
+        const w = await wr.json();
+        if (w.enabled) {
+          workspaceActive = true;
+          workspaceStore = new HttpWorkspaceStore(apiToken);
+          library = (w.models || []).map((m: { path: string; openComments?: number; isLfsPointer?: boolean }) => ({
+            title: `${m.path}${m.openComments ? ` (${m.openComments} open)` : ''}${m.isLfsPointer ? ' [LFS pointer]' : ''}`,
+            path: m.path,
+            url: apiUrl(`api/workspace/file?path=${encodeURIComponent(m.path)}`),
+            isWorkspace: true,
+            isLfsPointer: !!m.isLfsPointer,
+          }));
+        }
+      }
+    } catch { /* fall back to static library.json */ }
+  }
+  if (!workspaceActive) {
+    try {
+      // library.local.json (gitignored) wins in dev; library.json is what a deployment ships
+      for (const f of ['library.local.json', 'library.json']) {
+        const r = await fetch(f);
+        if (r.ok && (r.headers.get('content-type') || '').includes('json')) { library = (await r.json()).items; break; }
+      }
+    } catch { library = []; }
+  }
   const sel = $<HTMLSelectElement>('#library');
   for (const it of library) sel.add(new Option(it.title, it.path));
   sel.onchange = () => { const it = library.find((i) => i.path === sel.value); if (it) openUrl(it); };
   const want = new URLSearchParams(location.hash.slice(1)).get('file');
-  const it = library.find((i) => i.path === want) || library[0];
+  const it = library.find((i) => i.path === want) || library.find((i) => !i.isLfsPointer) || library[0];
   if (it) { sel.value = it.path; await openUrl(it); }
-  else status('Drop a 3MF, STEP, STL or GLB anywhere, or press File');
+  else status(workspaceActive ? 'No models found in workspace; export STL/STEP files or drop a file' : 'Drop a 3MF, STEP, STL or GLB anywhere, or press File');
 }
 
 // ---------- desktop: native open, drop, live reload ----------
@@ -118,8 +175,8 @@ if (desktop.isDesktop) {
   // An agent (or another window) edited the review file: pick up its changes.
   desktop.onReviewChanged(async (p) => {
     const cur = current;
-    if (cur?.path !== p) return;
-    const disk = await (store as desktop.ReviewStore).peek(p);
+    if (cur?.path !== p || !desktopStore) return;
+    const disk = await desktopStore.peek(p);
     if (!disk || current !== cur) return; // the user opened another model while we were reading
     // versions can tie while contents differ, so merge by comment id and compare contents
     const merged = mergeDocs(disk, cur.doc);
@@ -133,14 +190,14 @@ if (desktop.isDesktop) {
 
 $<HTMLInputElement>('#file').onchange = async (e) => {
   const f = (e.target as HTMLInputElement).files?.[0];
-  if (f) await open(await f.arrayBuffer(), f.name);
+  if (f) await open(await f.arrayBuffer(), f.name, f.name, undefined, desktopStore ?? localStore);
 };
 document.addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('dragging'); });
 document.addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('dragging'); });
 document.addEventListener('drop', async (e) => {
   e.preventDefault(); document.body.classList.remove('dragging');
   const f = e.dataTransfer?.files[0];
-  if (f) await open(await f.arrayBuffer(), f.name);
+  if (f) await open(await f.arrayBuffer(), f.name, f.name, undefined, desktopStore ?? localStore);
 });
 
 // ---------- part tree ----------
@@ -226,6 +283,7 @@ $('#meas-clear').onclick = () => viewer.clearMeasure();
 // ---------- composer ----------
 function startDraft(hit: Hit) {
   draft = hit;
+  draftId = newId();
   viewer.clearPins();
   drawPins();
   viewer.addPin('draft', '+', hit.part, hit.local.toArray() as [number, number, number], 'draft', () => {});
@@ -240,6 +298,7 @@ function hideComposer() {
   $<HTMLTextAreaElement>('#c-text').value = '';
   $<HTMLTextAreaElement>('#c-fix').value = '';
   draft = null;
+  draftId = null;
 }
 for (const b of Array.from(document.querySelectorAll<HTMLButtonElement>('#c-sev button'))) b.onclick = () => {
   severity = b.dataset.v as Severity;
@@ -250,16 +309,26 @@ $<HTMLFormElement>('#composer').onsubmit = async (e) => {
   e.preventDefault();
   if (!draft || !current) return;
   const now = new Date().toISOString();
+  const id = draftId ?? newId();
+  draftId = id;
   const c: ReviewComment = {
-    id: newId(), part: draft.part,
+    id, part: draft.part,
     anchor: { p: round(draft.local.toArray()), n: round(draft.normal.toArray()) },
     severity, text: $<HTMLTextAreaElement>('#c-text').value.trim(),
     fix: $<HTMLTextAreaElement>('#c-fix').value.trim() || undefined,
     selectors: selectorsFor(draft),
     status: 'open', author: author(), created: now, updated: now, rev: current.sha,
   };
-  current.doc.comments.push(c);
-  await store.save(current.doc);
+  const existingIdx = current.doc.comments.findIndex((x) => x.id === id);
+  if (existingIdx >= 0) current.doc.comments[existingIdx] = c;
+  else current.doc.comments.push(c);
+  try {
+    await current.store.save(current.doc);
+  } catch (err) {
+    current.doc.comments = current.doc.comments.filter((x) => x.id !== id);
+    status(`Save failed: ${(err as Error).message}`);
+    return;
+  }
   if (desktop.isDesktop && reviewWatched !== current.path) { reviewWatched = current.path; desktop.watch(current.path).catch((err) => console.warn('could not watch the review file', err)); }
   hideComposer();
   activeId = c.id;
@@ -332,12 +401,14 @@ function renderComments() {
 }
 async function act(c: ReviewComment, a: string) {
   if (!current) return;
+  const session = current;
+  const snapshot = JSON.stringify(session.doc);
   if (a === 'del') {
     if (!confirm('Delete this comment?')) return;
-    current.doc.comments = current.doc.comments.filter((x) => x !== c);
-    current.doc.deleted = [...(current.doc.deleted ?? []), c.id];
+    session.doc.comments = session.doc.comments.filter((x) => x !== c);
+    session.doc.deleted = [...(session.doc.deleted ?? []), c.id];
   } else if (a === 'link') {
-    setHash({ file: current.path, c: c.id });
+    setHash({ file: session.path, c: c.id });
     await navigator.clipboard?.writeText(location.href).catch(() => {});
     status('Link copied');
     return;
@@ -346,12 +417,21 @@ async function act(c: ReviewComment, a: string) {
   } else {
     const note = prompt(a === 'fixed' ? 'How was it fixed? (optional)' : 'Why not? (optional)') ?? undefined;
     c.status = a as 'fixed' | 'wontfix';
-    c.resolved = { by: author(), at: new Date().toISOString(), rev: current.sha, note: note || undefined };
+    c.resolved = { by: author(), at: new Date().toISOString(), rev: session.sha, note: note || undefined };
     c.updated = c.resolved.at;
   }
-  await store.save(current.doc);
-  buildTree();
-  renderComments();
+  try {
+    await session.store.save(session.doc);
+  } catch (err) {
+    // Only roll back the doc we attempted to save; never overwrite a newly-opened model's `current.doc`.
+    Object.assign(session.doc, JSON.parse(snapshot));
+    if (current === session) status(`Save failed: ${(err as Error).message}`);
+    return;
+  }
+  if (current === session) {
+    buildTree();
+    renderComments();
+  }
 }
 function focusComment(id: string) {
   activeId = id;
@@ -380,7 +460,8 @@ $<HTMLInputElement>('#import').onchange = async (e) => {
   const have = new Set(current.doc.comments.map((c) => c.id));
   const gone = new Set(current.doc.deleted ?? []);
   for (const c of doc.comments) if (!have.has(c.id) && !gone.has(c.id)) current.doc.comments.push(c);
-  await store.save(current.doc);
+  try { await current.store.save(current.doc); }
+  catch (err) { status(`Import save failed: ${(err as Error).message}`); return; }
   buildTree(); renderComments();
 };
 

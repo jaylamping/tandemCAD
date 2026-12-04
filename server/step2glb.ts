@@ -14,6 +14,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkBearer } from './workspace.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const script = resolve(here, '../tools/step2glb/step2glb.py');
@@ -72,6 +73,13 @@ const middleware: Connect.NextHandleFunction = async (req, res, next) => {
   const url = new URL(req.url || '', 'http://local');
   if (!url.pathname.endsWith('/api/step2glb')) return next();
   if (req.method !== 'POST') { res.statusCode = 405; res.end('POST a STEP file'); return; }
+  const apiToken = (process.env.TANDEMCAD_API_TOKEN || '').trim();
+  if (apiToken && !checkBearer(req, apiToken)) {
+    res.statusCode = 401;
+    res.setHeader('content-type', 'text/plain; charset=utf-8');
+    res.end('unauthorized');
+    return;
+  }
   const t0 = Date.now();
   try {
     const name = url.searchParams.get('name') || 'model.step';

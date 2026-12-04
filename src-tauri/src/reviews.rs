@@ -47,22 +47,114 @@ pub fn read_review(file: &Path, loose_dir: &Path, loose_key: &str) -> io::Result
 
 const AGENT_GUIDE: &str = include_str!("agent_guide.md");
 
-/// Atomic write (temp file, then rename). The first time a workspace gets a `.tandemcad/` folder it also
-/// gets a `.gitignore` containing `*` (reviews are not committed unless you remove it) and `AGENTS.md`.
+/// Atomic write (unique temp file + rename) using the shared cross-process `<path>.lock` protocol.
+#[cfg(test)]
 pub fn write_review(file: &Path, loose_dir: &Path, loose_key: &str, json: &str) -> io::Result<PathBuf> {
+    write_review_cas(file, loose_dir, loose_key, json, None)
+}
+
+/// Atomic write with optional compare-and-swap check (`expected_raw`) verified while holding `<path>.lock`.
+/// Uses an O_EXCL reclaim mutex (`<path>.lock.reclaim`) and single-handle metadata check so two processes
+/// recovering an abandoned lock can never unlink a freshly acquired lock.
+pub fn write_review_cas(
+    file: &Path,
+    loose_dir: &Path,
+    loose_key: &str,
+    json: &str,
+    expected_raw: Option<&str>,
+) -> io::Result<PathBuf> {
+    use std::io::Write;
     let p = review_path(file, loose_dir, loose_key);
     if let Some(root) = workspace_root(file) {
         let dir = root.join(DIR);
         if !dir.exists() {
             fs::create_dir_all(&dir)?;
-            fs::write(dir.join(".gitignore"), "*\n")?;
-            fs::write(dir.join("AGENTS.md"), AGENT_GUIDE)?;
+            let _ = fs::OpenOptions::new().write(true).create_new(true).open(dir.join(".gitignore"))
+                .and_then(|mut f| f.write_all(b"*\n"));
+            let _ = fs::OpenOptions::new().write(true).create_new(true).open(dir.join("AGENTS.md"))
+                .and_then(|mut f| f.write_all(AGENT_GUIDE.as_bytes()));
         }
     }
     if let Some(parent) = p.parent() { fs::create_dir_all(parent)?; }
-    let tmp = p.with_extension("json.tmp");
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, &p)?;
+    let lock_path = PathBuf::from(format!("{}.lock", p.display()));
+    let reclaim_path = PathBuf::from(format!("{}.lock.reclaim", p.display()));
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let lock_token = format!("{}:{now_ns}", std::process::id());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(mut lf) => {
+                let _ = writeln!(lf, "{lock_token}");
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Serialize stale-lock recovery behind an exclusive `.lock.reclaim` guard and
+                // acquire our fresh `<path>.lock` BEFORE releasing `.lock.reclaim`.
+                let mut acquired_via_reclaim = false;
+                if let Ok(_rf) = fs::OpenOptions::new().write(true).create_new(true).open(&reclaim_path) {
+                    let is_stale = fs::File::open(&lock_path)
+                        .and_then(|f| f.metadata())
+                        .and_then(|m| m.modified())
+                        .map(|t| t.elapsed().map(|d| d.as_secs() > 30).unwrap_or(false))
+                        .unwrap_or(false);
+                    if is_stale {
+                        let _ = fs::remove_file(&lock_path);
+                        if let Ok(mut lf) = fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+                            let _ = writeln!(lf, "{lock_token}");
+                            acquired_via_reclaim = true;
+                        }
+                    }
+                    let _ = fs::remove_file(&reclaim_path);
+                } else if let Ok(rm) = fs::File::open(&reclaim_path).and_then(|f| f.metadata()).and_then(|m| m.modified()) {
+                    if rm.elapsed().map(|d| d.as_secs() > 60).unwrap_or(false) {
+                        let _ = fs::remove_file(&reclaim_path);
+                    }
+                }
+                if acquired_via_reclaim {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for review lock"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let write_res: io::Result<()> = (|| {
+        if let Some(exp) = expected_raw {
+            let cur = match fs::read_to_string(&p) {
+                Ok(s) => s,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e),
+            };
+            if cur != exp {
+                return Err(io::Error::other("REVIEW_CONFLICT: review changed on disk"));
+            }
+        }
+        let tmp = PathBuf::from(format!("{}.{}.{now_ns}.tmp", p.display(), std::process::id()));
+        let res = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(json.as_bytes()))
+            .and_then(|_| fs::rename(&tmp, &p));
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
+    })();
+
+    if let Ok(cur) = fs::read_to_string(&lock_path) {
+        if cur.lines().next() == Some(lock_token.as_str()) {
+            let _ = fs::remove_file(&lock_path);
+        }
+    }
+    write_res?;
     Ok(p)
 }
 
@@ -179,5 +271,18 @@ mod tests {
         assert_eq!((es[1].rel.as_str(), es[1].model_exists), ("sub/b.stl", false));
         delete_review(&b, &l, "k").unwrap();
         assert_eq!(list_reviews(&a).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cas_rejects_stale_snapshot_when_concurrent_writer_updated_review() {
+        let root = tmp("cas");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let a = root.join("a.stl");
+        let l = tmp("l_cas");
+        write_review_cas(&a, &l, "k", "{\"v\":1}", Some("")).unwrap();
+        write_review_cas(&a, &l, "k", "{\"v\":2}", Some("{\"v\":1}")).unwrap();
+        let err = write_review_cas(&a, &l, "k", "{\"v\":3}", Some("{\"v\":1}")).unwrap_err();
+        assert!(err.to_string().contains("REVIEW_CONFLICT"));
+        assert_eq!(read_review(&a, &l, "k").unwrap().as_deref(), Some("{\"v\":2}"));
     }
 }

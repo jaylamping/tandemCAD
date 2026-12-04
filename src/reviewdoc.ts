@@ -81,18 +81,20 @@ function cleanComment(c: any): ReviewComment | null {
   };
 }
 
-/** Accept schema 1 (`{schema:1,file,comments}`) or 2 and return a validated schema 2 doc. */
+/** Accept schema 1 (`{schema:1,file,comments}`) or 2 and return a validated schema 2 doc (applying deleted tombstones). */
 export function upgradeDoc(raw: any, file: string): ReviewDoc {
   const clean = (list: unknown) => (Array.isArray(list) ? list : []).map(cleanComment).filter((c): c is ReviewComment => !!c);
   if (raw && raw.schema === 2) {
+    const deleted = Array.isArray(raw.deleted) ? [...new Set(raw.deleted.filter((x: unknown): x is string => typeof x === 'string'))] : undefined;
+    const gone = new Set(deleted ?? []);
     return {
       ...raw,
       modelId: str(raw.modelId) || 'm' + newId(),
       file: str(raw.file, file),
       revisions: (Array.isArray(raw.revisions) ? raw.revisions : []).filter((r: any) => r && typeof r.sha === 'string'),
       version: Number.isFinite(raw.version) ? raw.version : 0,
-      deleted: Array.isArray(raw.deleted) ? raw.deleted.filter((x: unknown) => typeof x === 'string') : undefined,
-      comments: clean(raw.comments),
+      deleted: deleted?.length ? deleted : undefined,
+      comments: clean(raw.comments).filter((c) => !gone.has(c.id)),
     };
   }
   const comments: ReviewComment[] = clean(raw?.comments);
@@ -127,8 +129,51 @@ const time = (t: string) => { const n = Date.parse(t); return Number.isNaN(n) ? 
 export const isClosed = (c: Pick<ReviewComment, 'status'>) => c.status === 'fixed' || c.status === 'wontfix';
 
 const stamp = (c: ReviewComment) => time(c.updated ?? c.created);
+const AGENT_ONLY_STATUSES = new Set<Status>(['claimed', 'proposed', 'suggested']);
 
-/** Union of two writers' views of the same model. The later `updated` wins per comment; ties keep `mine`. */
+/** True when a comment's latest timestamp came solely from appending a thread reply (not a human reopen). */
+function isReplyOnlyOpen(c: ReviewComment): boolean {
+  if (c.status !== 'open' || !c.thread?.length) return false;
+  const lastAt = c.thread[c.thread.length - 1]?.at;
+  return Boolean(lastAt && c.updated && time(c.updated) === time(lastAt));
+}
+
+function mergeThreads(a?: ThreadEntry[], b?: ThreadEntry[]): ThreadEntry[] | undefined {
+  const all = [...(a ?? []), ...(b ?? [])];
+  if (!all.length) return undefined;
+  const seen = new Set<string>();
+  const out: ThreadEntry[] = [];
+  for (const e of all) {
+    const k = `${e.by}\0${e.at}\0${e.text}`;
+    if (!seen.has(k)) { seen.add(k); out.push(e); }
+  }
+  out.sort((x, y) => time(x.at) - time(y.at));
+  return out;
+}
+
+function mergeTwoComments(disk: ReviewComment, mine: ReviewComment): ReviewComment {
+  // Enforce: neither an agent status (claimed/proposed/suggested) nor an agent reply-only `open` snapshot
+  // may overwrite a human close (fixed/wontfix) due to timestamps or clock skew.
+  let winner: ReviewComment;
+  let other: ReviewComment;
+  if (isClosed(disk) && (AGENT_ONLY_STATUSES.has(mine.status) || isReplyOnlyOpen(mine))) {
+    winner = disk; other = mine;
+  } else if (isClosed(mine) && (AGENT_ONLY_STATUSES.has(disk.status) || isReplyOnlyOpen(disk))) {
+    winner = mine; other = disk;
+  } else if (stamp(mine) >= stamp(disk)) {
+    winner = mine; other = disk;
+  } else {
+    winner = disk; other = mine;
+  }
+  const merged: ReviewComment = { ...winner };
+  const thread = mergeThreads(disk.thread, mine.thread);
+  if (thread) merged.thread = thread;
+  if (!merged.proposal && other.proposal) merged.proposal = other.proposal;
+  if (!merged.claim && other.claim) merged.claim = other.claim;
+  return merged;
+}
+
+/** Union of two writers' views of the same model. Preserves threads, tombstones, and human close decisions. */
 export function mergeDocs(disk: ReviewDoc, mine: ReviewDoc): ReviewDoc {
   const deleted = [...new Set([...(disk.deleted ?? []), ...(mine.deleted ?? [])])];
   const gone = new Set(deleted);
@@ -137,7 +182,7 @@ export function mergeDocs(disk: ReviewDoc, mine: ReviewDoc): ReviewDoc {
   for (const c of mine.comments) {
     if (gone.has(c.id)) continue;
     const d = byId.get(c.id);
-    if (!d || stamp(c) >= stamp(d)) byId.set(c.id, c);
+    byId.set(c.id, d ? mergeTwoComments(d, c) : c);
   }
   const revisions = [...disk.revisions];
   for (const r of mine.revisions) if (!revisions.some((x) => x.sha === r.sha)) revisions.push(r);

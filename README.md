@@ -14,9 +14,36 @@ A browser app for reviewing 3D parts and assemblies: open a file, spin it around
 - **Revisions:** the app hashes every file it opens (SHA-256). Each comment records the revision it was written against and is flagged "older rev" once the file changes.
 - Phone layout: Parts and Notes panels slide in from the sides.
 
-Comments are stored in the browser (localStorage) for now, with Export/Import JSON. Saving straight into a git repo is next.
+Comments are stored in `.tandemcad/reviews/<path>.json` in the workspace (both in the desktop app and in browser/phone workspace mode below), falling back to browser `localStorage` when opened standalone.
 
 Keyboard: `S` select, `C` comment, `M` measure, `F` fit, `Z` undo measurement, `Esc` cancel.
+
+## Phone / Browser Workspace Mode (Tailscale HTTPS or LAN)
+
+Serve any local CAD repository so you can inspect physical prints on your phone and write pins straight into `<repo>/.tandemcad/reviews/<path>.json`:
+
+```bash
+npm run build
+TANDEMCAD_WORKSPACE=/path/to/product-repo TANDEMCAD_API_TOKEN=<secret> \
+  npm run preview -- --host 127.0.0.1 --port 4173
+# Expose over Tailscale HTTPS (use built preview above for `/review` subpath mounts; Vite dev serves assets from `/`):
+tailscale serve --bg --https=443 --set-path /review http://127.0.0.1:4173
+# Open on phone (token is saved to sessionStorage and stripped from the URL):
+#   https://<your-node>.ts.net/review/#token=<secret>
+```
+
+- Always pin defects on **STL/STEP exports** (mm, unshifted origin) when feeding coordinates back to CAD scripts—`anchor.p`/`anchor.n` are in **part-local mm** (exact 1:1 for single-part exports; apply the named instance transform for multi-part assemblies). Slicer-reoriented 3MF plate files have transformed coordinates.
+- When `TANDEMCAD_API_TOKEN` is set, both `/api/workspace*` and `/api/step2glb` require `Authorization: Bearer <secret>`.
+
+## Repository Boundaries & Integration (3-Repo Architecture)
+
+`tandemCAD` is intentionally separate from CAD execution engines and product repositories:
+
+| Repo | Owns | Does NOT own |
+| --- | --- | --- |
+| **`tandemCAD`** *(this repo)* | 3D viewer (desktop Tauri + browser/phone), GPU print checks, STEP→GLB conversion, workspace HTTP review bridge (`server/workspace.ts`), and Schema 2 `.tandemcad/reviews/` contract. | CAD kernel automation, FEA solving, VM management, or product part designs. |
+| **[`cad-daddy`](https://github.com/jaylamping/cad-daddy)** | Env-agnostic `cad` CLI (`cad contract --json`), detached job runner, VM leases, CAD/FEA adapters, and `cad review` CLI for reading/claiming/proposing fixes on `.tandemcad/reviews/`. | Browser/phone 3D viewer or product designs. |
+| **Product repo** *(e.g. [`roark`](https://github.com/jaylamping/roark))* | Product source, `cad/` designs of record (Git LFS), build scripts, acceptance gates, and `.tandemcad/reviews/` pin files for those parts. | Copies of CAD engine tools or 3D viewer builds. |
 
 ## Comment format
 
@@ -24,12 +51,17 @@ One document per reviewed file. `part` is the node path inside the file; `anchor
 
 ```json
 {
-  "schema": 1,
-  "file": "designs/arm/upper_arm.3mf",
+  "schema": 2,
+  "modelId": "m1a2b3c4",
+  "file": "cad/exports/arm/upper_arm.stl",
+  "revisions": [
+    { "sha": "343b3a01a976b27121880ab823e57ccace0408a774690d262fec2b1de11ac7f7", "seen": "2026-11-08T04:00:31.543Z" }
+  ],
+  "version": 1,
   "comments": [
     {
       "id": "mw7b10s71cex",
-      "part": "upper_arm/upper_arm",
+      "part": "upper_arm",
       "anchor": { "p": [43.105, -16.86, 33.277], "n": [-0.089, -0.455, 0.886] },
       "severity": "major",
       "text": "Support scar on this face when printed on its side.",
@@ -37,6 +69,7 @@ One document per reviewed file. `part` is the node path inside the file; `anchor
       "status": "open",
       "author": "Joey",
       "created": "2026-11-08T04:00:31.543Z",
+      "updated": "2026-11-08T04:00:31.543Z",
       "rev": "343b3a01a976b27121880ab823e57ccace0408a774690d262fec2b1de11ac7f7"
     }
   ]

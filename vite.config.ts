@@ -1,6 +1,14 @@
 import { defineConfig } from 'vite';
-import { step2glb } from './server/step2glb';
+import { step2glb } from './server/step2glb.ts';
+import { workspace } from './server/workspace.ts';
 
 export default defineConfig({
-  plugins: [step2glb()],
+  base: './',
+  server: {
+    allowedHosts: ['.ts.net'],
+  },
+  preview: {
+    allowedHosts: ['.ts.net'],
+  },
+  plugins: [step2glb(), workspace()],
 });
