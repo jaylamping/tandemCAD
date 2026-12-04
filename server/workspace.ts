@@ -330,7 +330,9 @@ function readGitSnapshot(realRoot: string) {
   const statusRaw = run(['status', '--short']);
   const recentCommits = recentRaw ? recentRaw.split('\n').filter(Boolean) : [];
   const dirtyFiles = statusRaw ? statusRaw.split('\n').filter(Boolean).slice(0, 25) : [];
-  return { branch, head, recentCommits, dirtyFiles };
+  const rawDiff = run(['diff', '--unified=1', '--', '*.py', '*.scad', '*.ts', '*.js', '*.yaml', '*.yml', '*.toml']);
+  const codeDiff = rawDiff ? rawDiff.slice(0, 1800) + (rawDiff.length > 1800 ? '\n…(truncated)' : '') : '';
+  return { branch, head, recentCommits, dirtyFiles, codeDiff };
 }
 
 async function discoverRelatedSources(realRoot: string, modelRel: string): Promise<string[]> {

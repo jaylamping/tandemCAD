@@ -1986,6 +1986,58 @@ body.mode-measure #view canvas { cursor: crosshair; }
   letter-spacing: 0.06em;
   color: var(--accent);
 }
+.ho-madlib {
+  margin: 0 0 8px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-strong);
+  font-size: 12.5px;
+  line-height: 2;
+  color: var(--fg-2);
+}
+.ho-blank {
+  width: 100%;
+  margin: 2px 0 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.30);
+  background: rgba(9, 11, 16, 0.72);
+  color: var(--fg);
+  font-size: 12px;
+  outline: none;
+  display: block;
+}
+.ho-blank::placeholder { color: var(--fg-muted); }
+.ho-blank:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.14); }
+
+.ho-advanced {
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: rgba(0, 0, 0, 0.16);
+}
+.ho-advanced summary {
+  padding: 8px 10px;
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--fg-2);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.ho-advanced summary::after { content: '▸'; opacity: 0.65; transition: transform 140ms ease; }
+.ho-advanced[open] summary::after { transform: rotate(90deg); }
+.ho-advanced summary:hover { color: var(--fg); }
+.ho-adv-inner {
+  padding: 4px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-top: 1px solid var(--line);
+}
 .ho-sec-head {
   display: flex;
   align-items: center;

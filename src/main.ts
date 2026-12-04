@@ -94,9 +94,31 @@ let current: {
   store: CommentStore;
 } | null = null;
 
-type LiveSnapshot = { sha: string; buf: ArrayBuffer; label: string; ts: number };
+type SnapGeom = {
+  size: [number, number, number];
+  min: [number, number, number];
+  max: [number, number, number];
+  volumeCm3: number;
+  petgGrams: number;
+  tris: number;
+  bodies: number;
+};
+type LiveSnapshot = { sha: string; buf: ArrayBuffer; label: string; ts: number; geom?: SnapGeom };
 let revHistory: LiveSnapshot[] = [];
 let revActiveIdx = -1;
+
+function captureCurrentGeom(): SnapGeom {
+  const st = viewer.stats();
+  const cadBox = new THREE.Box3();
+  for (const m of viewer.meshes) {
+    if (!m.visible || m.userData.kind === 'modifier') continue;
+    m.geometry.computeBoundingBox();
+    if (m.geometry.boundingBox) cadBox.union(m.geometry.boundingBox);
+  }
+  const min: [number, number, number] = cadBox.isEmpty() ? [0, 0, 0] : [cadBox.min.x, cadBox.min.y, cadBox.min.z];
+  const max: [number, number, number] = cadBox.isEmpty() ? [0, 0, 0] : [cadBox.max.x, cadBox.max.y, cadBox.max.z];
+  return { size: st.size, min, max, volumeCm3: st.volumeCm3, petgGrams: st.petgGrams, tris: st.tris, bodies: st.bodies };
+}
 
 let loadSeq = 0;
 let activeAbort: AbortController | null = null;
@@ -601,18 +623,19 @@ async function openBuffer(
     setActiveCheck('', false);
   }
 
-  // Manage live revision timeline for this file
+  // Manage live revision timeline + before/after geometric telemetry for this file
+  const geomNow = captureCurrentGeom();
   if (opts?.fromHistoryIdx != null) {
     revActiveIdx = opts.fromHistoryIdx;
   } else if (current?.path !== path) {
-    revHistory = [{ sha, buf, label: 'v1', ts: Date.now() }];
+    revHistory = [{ sha, buf, label: 'v1', ts: Date.now(), geom: geomNow }];
     revActiveIdx = 0;
   } else if (sameFileChanged) {
     const existingIdx = revHistory.findIndex((s) => s.sha === sha);
     if (existingIdx >= 0) {
       revActiveIdx = existingIdx;
     } else {
-      revHistory.push({ sha, buf, label: `v${revHistory.length + 1}`, ts: Date.now() });
+      revHistory.push({ sha, buf, label: `v${revHistory.length + 1}`, ts: Date.now(), geom: geomNow });
       if (revHistory.length > 10) revHistory.shift();
       revActiveIdx = revHistory.length - 1;
     }
@@ -2223,7 +2246,7 @@ type JournalEntry = { id: string; provider: string; prompt: string; summary: str
 type WorkspaceContext = {
   rootName: string;
   modelPath: string | null;
-  git: { branch: string; head: string; recentCommits: string[]; dirtyFiles: string[] } | null;
+  git: { branch: string; head: string; recentCommits: string[]; dirtyFiles: string[]; codeDiff?: string } | null;
   relatedSources: string[];
   handoff: { constraints: string[]; journal: JournalEntry[] };
 };
@@ -2264,11 +2287,19 @@ async function fetchWorkspaceContext() {
   }
 }
 
+function intentFromMadlib(): string {
+  const focus = $<HTMLInputElement>('#ho-intent-do')?.value.trim() || '';
+  const keep = $<HTMLInputElement>('#ho-intent-keep')?.value.trim() || '';
+  if (!focus && !keep) return '';
+  if (focus && keep) return `Focus on: ${focus}. Preserve / do not alter: ${keep}.`;
+  return focus ? `Focus on: ${focus}.` : `Preserve / do not alter: ${keep}.`;
+}
+
 async function persistHandoffToWorkspace(opts?: { writeMarkdown?: boolean; writeSnapshot?: boolean }): Promise<{ markdownPath?: string; snapshotPath?: string } | null> {
   if (desktop.isDesktop || !workspaceStore || !current) return null;
   const constraints = workspaceCtx?.handoff.constraints ?? [];
   const journal = workspaceCtx?.handoff.journal ?? [];
-  const markdown = opts?.writeMarkdown ? compileHandoffMarkdown($<HTMLTextAreaElement>('#ho-goal').value.trim()) : undefined;
+  const markdown = opts?.writeMarkdown ? compileHandoffMarkdown(intentFromMadlib()) : undefined;
   const snapshotDataUrl = opts?.writeSnapshot && handoffOpts.snapshot ? viewer.screenshot() : undefined;
   try {
     const res = await fetch(apiUrl(`api/workspace/handoff?path=${encodeURIComponent(current.path)}`), {
@@ -2312,20 +2343,8 @@ function renderAgentProviders() {
         $('#handoff-banner').hidden = false;
       }
       renderAgentProviders();
-      updateHandoffDispatchLabel();
     };
     wrap.appendChild(b);
-  }
-  updateHandoffDispatchLabel();
-}
-
-function updateHandoffDispatchLabel() {
-  const btn = $('#ho-dispatch');
-  if (selectedProvider) {
-    btn.textContent = `Hand Off to ${providerNameOf(selectedProvider)}`;
-    btn.hidden = false;
-  } else {
-    btn.hidden = true;
   }
 }
 
@@ -2449,6 +2468,42 @@ function compileHandoffMarkdown(goal = '', opts = handoffOpts): string {
     if (lastCheckReport) {
       lines.push(`- **Active Print Check (${lastCheckReport.kind}):** ${lastCheckReport.text}`);
     }
+
+    // Automatic Before → After geometric delta across live revisions (infers what physically changed!)
+    if (revHistory.length >= 2) {
+      const first = revHistory[0];
+      const prev = revHistory[Math.max(0, revActiveIdx - 1)];
+      const cur = revHistory[revActiveIdx] ?? revHistory[revHistory.length - 1];
+      const base = prev !== cur ? prev : first;
+      if (base?.geom && cur?.geom && base !== cur) {
+        const sg = (n: number) => `${n >= 0 ? '+' : ''}${n.toFixed(2)}`;
+        const dSize = [cur.geom.size[0] - base.geom.size[0], cur.geom.size[1] - base.geom.size[1], cur.geom.size[2] - base.geom.size[2]];
+        const dVol = cur.geom.volumeCm3 - base.geom.volumeCm3;
+        const dMass = cur.geom.petgGrams - base.geom.petgGrams;
+        const dTris = cur.geom.tris - base.geom.tris;
+        const pctVol = base.geom.volumeCm3 > 0.01 ? (dVol / base.geom.volumeCm3) * 100 : 0;
+        const movedFaces: string[] = [];
+        (['X', 'Y', 'Z'] as const).forEach((ax, i) => {
+          const dMin = cur.geom!.min[i] - base.geom!.min[i];
+          const dMax = cur.geom!.max[i] - base.geom!.max[i];
+          if (Math.abs(dMin) >= 0.05) movedFaces.push(`-${ax} face ${sg(dMin)} mm`);
+          if (Math.abs(dMax) >= 0.05) movedFaces.push(`+${ax} face ${sg(dMax)} mm`);
+        });
+        lines.push(`- **Before → After Geometric Delta (${base.label} → ${cur.label}):**`);
+        lines.push(`  - Size Δ: X ${sg(dSize[0])} mm · Y ${sg(dSize[1])} mm · Z ${sg(dSize[2])} mm`);
+        lines.push(`  - Material Δ: ${sg(dVol)} cm³ (${sg(dMass)} g PETG, ${sg(pctVol)}% — ${dVol > 0.05 ? 'material added' : dVol < -0.05 ? 'material removed / cut' : 'volume preserved'})`);
+        if (movedFaces.length) lines.push(`  - Shifted envelope faces: ${movedFaces.join(', ')}`);
+        if (Math.abs(dTris) >= 10) lines.push(`  - Mesh complexity Δ: ${dTris > 0 ? '+' : ''}${dTris.toLocaleString('en-US')} tris (bodies ${base.geom.bodies} → ${cur.geom.bodies})`);
+      }
+    }
+    lines.push('');
+  }
+
+  if (opts.git && workspaceCtx?.git?.codeDiff) {
+    lines.push(`## Uncommitted CAD Script Diff (Recent Parameter Edits)`);
+    lines.push('```diff');
+    lines.push(workspaceCtx.git.codeDiff);
+    lines.push('```');
     lines.push('');
   }
 
@@ -2548,12 +2603,11 @@ function renderHandoffModal() {
   $('#ho-cnt-journal').textContent = jrN ? `${jrN} turn${jrN === 1 ? '' : 's'}` : '0';
 
   renderHandoffConstraints();
-  const md = compileHandoffMarkdown($<HTMLTextAreaElement>('#ho-goal').value.trim());
+  const md = compileHandoffMarkdown(intentFromMadlib());
   $('#ho-preview').textContent = md;
   const estTokens = Math.max(1, Math.ceil(md.length / 4));
   $('#ho-tokens').textContent = `~${estTokens.toLocaleString('en-US')} tokens · ${(md.length / 1024).toFixed(1)} KB`;
   $('#ho-save-disk').textContent = handoffOpts.snapshot ? 'Save HANDOFF.md + PNG' : 'Save HANDOFF.md';
-  updateHandoffDispatchLabel();
 }
 
 async function openHandoffModal() {
@@ -2563,7 +2617,6 @@ async function openHandoffModal() {
   renderHandoffModal();
 }
 
-$('#btn-handoff').onclick = () => void openHandoffModal();
 $('#agent-open-handoff').onclick = () => void openHandoffModal();
 $('#handoff-banner-open').onclick = () => void openHandoffModal();
 $('#handoff-close').onclick = () => (handoffModal.hidden = true);
@@ -2578,7 +2631,6 @@ for (const cb of $$<HTMLInputElement>('#ho-sections input[type="checkbox"]')) {
     renderHandoffModal();
   };
 }
-$('#ho-goal').oninput = renderHandoffModal;
 $('#ho-refresh').onclick = async () => {
   await fetchWorkspaceContext();
   renderHandoffModal();
@@ -2600,10 +2652,12 @@ $<HTMLFormElement>('#ho-constraint-form').onsubmit = async (e) => {
   await persistHandoffToWorkspace();
 };
 
+$('#ho-intent-do').oninput = renderHandoffModal;
+$('#ho-intent-keep').oninput = renderHandoffModal;
 $('#ho-copy').onclick = async () => {
-  const md = compileHandoffMarkdown($<HTMLTextAreaElement>('#ho-goal').value.trim());
+  const md = compileHandoffMarkdown(intentFromMadlib());
   await navigator.clipboard?.writeText(md).catch(() => {});
-  toast(`Copied Design Handoff (~${Math.ceil(md.length / 4)} tokens)`, 'ok', undefined, 2600);
+  toast(`Copied Handoff (~${Math.ceil(md.length / 4)} tokens)`, 'ok', undefined, 2600);
 };
 
 $('#ho-save-disk').onclick = async () => {
@@ -2623,17 +2677,6 @@ $('#ho-save-disk').onclick = async () => {
   } else {
     toast('Start in workspace mode to save .tandemcad/handoff/', 'warn');
   }
-};
-
-$('#ho-dispatch').onclick = async () => {
-  const goal = $<HTMLTextAreaElement>('#ho-goal').value.trim() || 'Review the Design Handoff above, confirm you understand all constraints & open pins, and proceed with the next edits.';
-  await persistHandoffToWorkspace({ writeMarkdown: true, writeSnapshot: handoffOpts.snapshot });
-  handoffModal.hidden = true;
-  setRightTab('agent');
-  openRightPanel();
-  if (selectedProvider) delete agentSessions[selectedProvider]; // fresh handoff session on target agent!
-  handoffArmedForSwitch = true;
-  void runAgentPrompt(goal, true);
 };
 
 function formatAgentProse(raw: string): string {
