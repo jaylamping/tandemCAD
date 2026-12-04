@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createWorkspaceMiddleware, resolveSafeModelPath } from '../server/workspace.ts';
+import { buildSpawnSpec, createAgentMiddleware } from '../server/agent.ts';
 import { mergeDocs, upgradeDoc } from '../src/reviewdoc.ts';
 
 function startTestServer(rootDir, opts = {}) {
@@ -182,4 +183,114 @@ test('mergeDocs preserves concurrent agent replies and human close decisions ove
   const merged2 = mergeDocs(openWithNewerReply, phone);
   assert.equal(merged2.comments[0].status, 'fixed');
   assert.equal(merged2.comments[0].thread?.[0].text, 'Re-measured bore');
+});
+
+test('disabled workspace rejects context, handoff, and events with 404 without writing to cwd', async () => {
+  const { server, base } = await startTestServer(undefined);
+  try {
+    const rootRes = await fetch(`${base}/api/workspace`);
+    assert.equal(rootRes.status, 200);
+    assert.equal((await rootRes.json()).enabled, false);
+
+    assert.equal((await fetch(`${base}/api/workspace/events`)).status, 404);
+    assert.equal((await fetch(`${base}/api/workspace/context?path=part.stl`)).status, 404);
+    const putRes = await fetch(`${base}/api/workspace/handoff?path=part.stl`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ constraints: ['x'], markdown: '# hijack' }),
+    });
+    assert.equal(putRes.status, 404);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('symlinked .tandemcad/handoff is rejected with 403 and invalid PNG magic is not written', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'tandemcad-handoff-sec-'));
+  const ws = join(tmp, 'repo');
+  const outside = join(tmp, 'outside');
+  mkdirSync(join(ws, '.tandemcad'), { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(join(ws, 'part.stl'), 'solid p\nendsolid p\n');
+  symlinkSync(outside, join(ws, '.tandemcad', 'handoff'));
+
+  const { server, base } = await startTestServer(ws, { apiToken: 'tok-h' });
+  try {
+    const res = await fetch(`${base}/api/workspace/handoff?path=part.stl`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer tok-h', 'content-type': 'application/json' },
+      body: JSON.stringify({ constraints: ['M4'], markdown: '# test' }),
+    });
+    assert.equal(res.status, 403);
+    assert.equal(existsSync(join(outside, 'HANDOFF.md')), false);
+  } finally {
+    await new Promise((r) => server.close(r));
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // Valid workspace: rejects bogus PNG bytes and clamps oversized journal fields
+  const tmp2 = mkdtempSync(join(tmpdir(), 'tandemcad-handoff-val-'));
+  writeFileSync(join(tmp2, 'part.stl'), 'solid p\nendsolid p\n');
+  const s2 = await startTestServer(tmp2, { apiToken: 'tok-h2' });
+  try {
+    const res = await fetch(`${s2.base}/api/workspace/handoff?path=part.stl`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer tok-h2', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        constraints: ['M4 clearance'],
+        journal: [{ provider: 'Test', prompt: 'x'.repeat(500), summary: 'y'.repeat(900), tools: ['t1'] }],
+        markdown: '# Handoff',
+        snapshotDataUrl: 'data:image/png;base64,' + Buffer.from('NOT_A_REAL_PNG').toString('base64'),
+      }),
+    });
+    assert.equal(res.status, 200);
+    const out = await res.json();
+    assert.equal(out.markdownPath, '.tandemcad/handoff/HANDOFF.md');
+    assert.equal(out.snapshotPath, null);
+    assert.equal(existsSync(join(tmp2, '.tandemcad', 'handoff', 'view.png')), false);
+    const saved = JSON.parse(readFileSync(join(tmp2, '.tandemcad', 'handoff', 'part.stl.json'), 'utf-8'));
+    assert.equal(saved.journal[0].prompt.length, 200);
+    assert.equal(saved.journal[0].summary.length, 400);
+  } finally {
+    await new Promise((r) => s2.server.close(r));
+    rmSync(tmp2, { recursive: true, force: true });
+  }
+});
+
+test('agent bridge fails closed without apiToken and builds safe Codex/Claude/Agy specs', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'tandemcad-agent-sec-'));
+  const mw = createAgentMiddleware(tmp, {});
+  const srv = http.createServer((req, res) => mw(req, res, () => { res.statusCode = 404; res.end(); }));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const provRes = await fetch(`${base}/api/agent/providers`);
+    assert.equal(provRes.status, 200);
+    const prov = await provRes.json();
+    assert.equal(prov.enabled, false);
+    assert.equal(prov.reason, 'token_required');
+
+    const runRes = await fetch(`${base}/api/agent/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'codex', prompt: 'hello' }),
+    });
+    assert.equal(runRes.status, 401);
+  } finally {
+    await new Promise((r) => srv.close(r));
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // Verify Codex 0.174+ uses `-s workspace-write` + stdin (no `--full-auto`) and `exec resume` on follow-ups
+  const c1 = buildSpawnSpec('codex', '--leading-dash-prompt', 'edit');
+  assert.deepEqual(c1.args, ['exec', '--json', '-s', 'workspace-write', '-']);
+  assert.equal(c1.stdinText, '--leading-dash-prompt');
+  const c2 = buildSpawnSpec('codex', 'follow up', 'edit', 'thread-1234');
+  assert.deepEqual(c2.args, ['exec', 'resume', '--json', 'thread-1234', '-']);
+  assert.equal(c2.stdinText, 'follow up');
+
+  // Verify leading-dash prompt is neutralized for claude / agy
+  const cl = buildSpawnSpec('claude', '--help', 'edit', 'sess-9999');
+  assert.equal(cl.args[1], ' --help');
+  assert.ok(cl.args.includes('--resume'));
 });

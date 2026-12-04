@@ -2,110 +2,648 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
-  <title>Part Review</title>
-  <link rel="stylesheet" href="/src/style.css" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+  <title>TandemCAD Studio</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2311141a'/%3E%3Cpath d='M16 5.5 25.5 11v10L16 26.5 6.5 21V11L16 5.5Z' fill='none' stroke='%23f59e0b' stroke-width='2' stroke-linejoin='round'/%3E%3Cpath d='M16 16v10.5M16 16 25.5 11M16 16 6.5 11' fill='none' stroke='%23f59e0b' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./src/style.css" />
 </head>
 <body>
-  <header id="bar">
-    <select id="library" title="Open a part from the library"><option value="">Open part…</option></select>
-    <label class="btn" title="Open a local 3MF / STEP / STL / GLB">File<input id="file" type="file" accept=".3mf,.step,.stp,.stl,.glb,.gltf" hidden /></label>
-    <div class="seg" id="modes">
-      <button data-mode="select" class="on" title="Select a part (S)">Select</button>
-      <button data-mode="pin" title="Tap a spot to pin a comment (C)">Comment</button>
-      <button data-mode="measure" title="Tap two points (M)">Measure</button>
-    </div>
-    <select id="views" title="Camera view">
-      <option value="iso">Iso</option><option value="front">Front</option><option value="back">Back</option>
-      <option value="left">Left</option><option value="right">Right</option><option value="top">Top</option><option value="bottom">Bottom</option>
-    </select>
-    <button id="fit" class="btn" title="Fit (F)">Fit</button>
-    <span id="status"></span>
-    <div class="spacer"></div>
-    <button id="toggle-left" class="btn mobile">Parts</button>
-    <button id="toggle-right" class="btn mobile">Notes <b id="open-count"></b></button>
-  </header>
-  <main>
-    <aside id="left" class="panel">
-      <section>
-        <h3>Explode</h3>
-        <div class="row">
-          <select id="explode-mode" title="Direction parts move in">
-            <option value="radial">Radial</option><option value="x">Along X</option><option value="y">Along Y</option><option value="z">Along Z</option>
-          </select>
-          <span id="explode-val" class="hint"></span>
-        </div>
-        <input id="explode" type="range" min="0" max="1.5" step="0.01" value="0" />
-      </section>
-      <section>
-        <h3>Section</h3>
-        <div class="row">
-          <select id="sec-axis"><option value="">Off</option><option value="x">X</option><option value="y">Y</option><option value="z">Z</option></select>
-          <label class="chk"><input id="sec-flip" type="checkbox" />Flip</label>
-        </div>
-        <input id="sec-pos" type="range" min="0" max="1" step="0.002" value="0.5" />
-        <div id="sec-val" class="hint"></div>
-      </section>
-      <section id="measure" hidden>
-        <h3>Measure</h3>
-        <div class="seg" id="meas-kind">
-          <button data-k="distance" class="on" title="Two points: distance and ΔX/Y/Z. Snaps to nearby corners">Distance</button>
-          <button data-k="angle" title="Two faces: angle, or gap if parallel">Face angle</button>
-        </div>
-        <div class="row">
-          <button id="meas-undo" class="btn" title="Remove the last measurement (Z)">Undo</button>
-          <button id="meas-clear" class="btn">Clear</button>
-        </div>
-        <div id="meas-msg" class="hint"></div>
-      </section>
-      <section id="checks">
-        <h3>Print checks</h3>
-        <div class="row">
-          <select id="chk-kind">
-            <option value="">Off</option><option value="overhang">Overhang</option>
-            <option value="wall">Wall thickness</option><option value="distance">Distance to baseline</option>
-          </select>
-          <button id="chk-run" class="btn" title="Recompute">Run</button>
-        </div>
-        <div class="row" id="chk-th-overhang" hidden><label class="chk">Limit <input id="th-overhang" type="number" min="20" max="80" step="5" value="45" />°</label></div>
-        <div class="row" id="chk-th-wall" hidden><label class="chk">Thin below <input id="th-wall" type="number" min="0.1" max="10" step="0.1" value="1.2" /> mm</label></div>
-        <div class="row" id="chk-th-distance" hidden>
-          <button id="chk-base" class="btn" title="Use the model as it is now as the older revision">Set baseline</button>
-          <label class="chk">± <input id="th-dist" type="number" min="0.05" max="20" step="0.05" value="0.5" /> mm</label>
-        </div>
-        <div id="chk-base-info" class="hint"></div>
-        <div id="chk-legend" hidden><div class="bar"></div><div class="ticks"></div></div>
-        <div id="chk-msg" class="hint"></div>
-      </section>
-      <section>
-        <h3>Parts <label class="chk small"><input id="show-mod" type="checkbox" checked />modifiers</label></h3>
-        <ul id="tree"></ul>
-      </section>
-      <section id="info"></section>
-    </aside>
-    <div id="view"></div>
-    <aside id="right" class="panel">
-      <div class="row between"><h3>Comments</h3>
-        <select id="filter"><option value="open">Open</option><option value="all">All</option><option value="part">Selected part</option></select>
+  <header id="topbar">
+    <div class="tb-left">
+      <button id="toggle-left" class="icon-btn" title="Toggle parts sidebar ([)" aria-label="Toggle parts sidebar">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2.5" y="3.5" width="15" height="13" rx="2.2"/><path d="M7.5 3.5v13"/>
+        </svg>
+      </button>
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round">
+          <path d="M12 3 20.2 7.7v8.6L12 21 3.8 16.3V7.7L12 3Z"/>
+          <path d="M12 12v9M12 12l8.2-4.3M12 12 3.8 7.7"/>
+        </svg>
+        <span class="brand-name">TandemCAD</span>
+        <span id="ws-badge" class="ws-pill" hidden></span>
+        <span id="live-pill" class="live-pill" title="Watching workspace for real-time model & review updates" hidden>
+          <span class="live-pulse"></span><span>Live</span>
+        </span>
       </div>
-      <form id="composer" hidden>
-        <div class="target" id="c-target"></div>
-        <div class="seg sev" id="c-sev">
-          <button type="button" data-v="blocker">Blocker</button><button type="button" data-v="major" class="on">Major</button>
-          <button type="button" data-v="minor">Minor</button><button type="button" data-v="note">Note</button>
+    </div>
+
+    <div class="tb-center">
+      <div id="part-pill" class="part-pill">
+        <button id="part-pill-btn" class="part-pill-main" type="button" title="Jump to part list (/)">
+          <span id="part-folder" class="part-folder" hidden></span>
+          <span id="part-title" class="part-title">No part loaded</span>
+        </button>
+        <div id="fmt-switch" class="fmt-switch" hidden>
+          <button type="button" data-fmt="stl" title="Load fast triangulated STL mesh">STL</button>
+          <button type="button" data-fmt="step" title="Tessellate exact B-Rep STEP via OpenCascade">STEP</button>
         </div>
-        <textarea id="c-text" rows="3" placeholder="What's wrong?" required></textarea>
-        <textarea id="c-fix" rows="2" placeholder="Suggested fix (optional)"></textarea>
-        <div class="row"><button class="btn primary" type="submit">Pin comment</button><button class="btn" type="button" id="c-cancel">Cancel</button></div>
-      </form>
-      <ol id="comments"></ol>
-      <div class="row foot">
-        <button class="btn" id="export">Export JSON</button>
-        <label class="btn">Import<input id="import" type="file" accept=".json" hidden /></label>
+      </div>
+
+      <label class="icon-btn file-btn" title="Open local 3MF, STEP, STL, or GLB file">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 6.5a2 2 0 0 1 2-2h3.2l1.6 2H15a2 2 0 0 1 2 2v5.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6.5Z"/>
+        </svg>
+        <input id="file" type="file" accept=".3mf,.step,.stp,.stl,.glb,.gltf" hidden />
+      </label>
+
+      <div class="seg-pill" id="modes" role="group" aria-label="Interaction mode">
+        <button type="button" data-mode="select" class="on" aria-pressed="true" title="Orbit & select bodies (S)">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 3.5 15.5 10l-4.6 1.2L9 16 5 3.5Z"/>
+          </svg>
+          <span>Select</span>
+        </button>
+        <button type="button" data-mode="pin" aria-pressed="false" title="Click any surface to pin a review note (C)">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 17s5.5-4.3 5.5-8.5a5.5 5.5 0 1 0-11 0C4.5 12.7 10 17 10 17Z"/><circle cx="10" cy="8.5" r="1.8"/>
+          </svg>
+          <span>Pin</span>
+        </button>
+        <button type="button" data-mode="measure" aria-pressed="false" title="Measure point distance or face angle (M)">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3.5 13.5 13.5 3.5l3 3-10 10-3-3Z"/><path d="m7.5 9.5 1.5 1.5m1.5-4.5 1.5 1.5"/>
+          </svg>
+          <span>Measure</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="tb-right">
+      <div class="tb-display-inline">
+        <div class="finish-bar" id="finish-bar" role="group" aria-label="Surface material finish">
+          <button type="button" data-finish="white" class="swatch-btn on" aria-label="Studio White PETG" title="Studio White PETG">
+            <span class="swatch sw-white"></span>
+          </button>
+          <button type="button" data-finish="black" class="swatch-btn" aria-label="Charcoal PETG" title="Charcoal PETG">
+            <span class="swatch sw-black"></span>
+          </button>
+          <button type="button" data-finish="clay" class="swatch-btn" aria-label="Machined Clay" title="Machined Clay">
+            <span class="swatch sw-clay"></span>
+          </button>
+          <button type="button" data-finish="palette" class="swatch-btn" aria-label="Multi-Body Palette" title="Multi-Body Palette">
+            <span class="swatch sw-palette"></span>
+          </button>
+        </div>
+
+        <div class="tb-group">
+          <button id="btn-edges" type="button" class="icon-btn on" aria-pressed="true" title="Toggle technical crease edges (G)" aria-label="Crease edges">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 3 16.5 6.8v6.4L10 17l-6.5-3.8V6.8L10 3Z"/><path d="M10 10v7m0-7 6.5-3.2M10 10 3.5 6.8"/>
+            </svg>
+          </button>
+          <button id="btn-wire" type="button" class="icon-btn" aria-pressed="false" title="Toggle mesh wireframe (W)" aria-label="Wireframe">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10" cy="10" r="6.8"/><ellipse cx="10" cy="10" rx="3.1" ry="6.8"/><path d="M3.5 10h13"/>
+            </svg>
+          </button>
+          <button id="btn-grid" type="button" class="icon-btn on" aria-pressed="true" title="Toggle floor grid" aria-label="Floor grid">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3.5 6.5h13M3.5 10h13M3.5 13.5h13M6.5 3.5v13M10 3.5v13M13.5 3.5v13"/>
+            </svg>
+          </button>
+          <button id="btn-stage-theme" type="button" class="icon-btn" aria-pressed="false" title="Toggle light / dark stage backdrop (B)" aria-label="Stage backdrop">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10" cy="10" r="3.4"/><path d="M10 2.8v1.8M10 15.4v1.8M2.8 10h1.8M15.4 10h1.8M4.9 4.9l1.3 1.3M13.8 13.8l1.3 1.3M15.1 4.9l-1.3 1.3M6.2 13.8l-1.3 1.3"/>
+            </svg>
+          </button>
+          <button id="btn-shot" type="button" class="icon-btn" title="Save viewport screenshot PNG" aria-label="Screenshot">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3.5 7.5a2 2 0 0 1 2-2h1.6l1.1-1.6h3.6l1.1 1.6h1.6a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-7Z"/><circle cx="10" cy="11" r="2.6"/>
+            </svg>
+          </button>
+          <button id="btn-keys" type="button" class="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10" cy="10" r="7.2"/><path d="M8.2 7.8a1.9 1.9 0 0 1 3.7.6c0 1.3-1.9 1.7-1.9 3"/><circle cx="10" cy="14" r=".7" fill="currentColor"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="view-menu-wrap">
+        <button id="btn-view-menu" type="button" class="icon-btn view-menu-btn" aria-expanded="false" aria-haspopup="true" title="Display, finish &amp; stage options" aria-label="View options">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="10" cy="10" r="2.7"/><path d="M3 10s2.8-5 7-5 7 5 7 5-2.8 5-7 5-7-5-7-5Z"/>
+          </svg>
+        </button>
+        <div id="view-popover" class="view-popover" hidden>
+          <div class="vp-label">Material Finish</div>
+          <div class="vp-finishes" id="vp-finishes">
+            <button type="button" data-finish="white" class="vp-fin on"><span class="swatch sw-white"></span><span>White</span></button>
+            <button type="button" data-finish="black" class="vp-fin"><span class="swatch sw-black"></span><span>Charcoal</span></button>
+            <button type="button" data-finish="clay" class="vp-fin"><span class="swatch sw-clay"></span><span>Clay</span></button>
+            <button type="button" data-finish="palette" class="vp-fin"><span class="swatch sw-palette"></span><span>Multi</span></button>
+          </div>
+          <div class="vp-label">Display</div>
+          <div class="vp-toggles">
+            <button type="button" data-vact="edges" class="vp-btn on">Crease Edges</button>
+            <button type="button" data-vact="wire" class="vp-btn">Wireframe</button>
+            <button type="button" data-vact="grid" class="vp-btn on">Floor Grid</button>
+            <button type="button" data-vact="stage" class="vp-btn">Light Stage</button>
+            <button type="button" data-vact="shot" class="vp-btn">Screenshot PNG</button>
+            <button type="button" data-vact="keys" class="vp-btn">Shortcuts (?)</button>
+          </div>
+        </div>
+      </div>
+
+      <button id="toggle-right" type="button" class="review-toggle" aria-expanded="true" title="Toggle studio panel (])" aria-label="Toggle studio panel">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v6A2.5 2.5 0 0 1 13.5 14H8l-4 3v-3.5"/>
+        </svg>
+        <span class="rt-lbl">Studio</span>
+        <span id="open-count" class="count-pill" hidden></span>
+      </button>
+    </div>
+  </header>
+
+  <main id="workspace">
+    <!-- LEFT SIDEBAR: WORKSPACE MODELS + SCENE BODIES -->
+    <aside id="left" class="panel panel-left">
+      <div class="panel-tabs two-col" id="left-tabs">
+        <button type="button" data-tab="models" class="on">Models <span id="models-count" class="tab-cnt"></span></button>
+        <button type="button" data-tab="bodies">Bodies <span id="bodies-count" class="tab-cnt"></span></button>
+      </div>
+
+      <div id="tab-models" class="tab-pane">
+        <div class="search-wrap">
+          <svg class="search-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <circle cx="8.8" cy="8.8" r="5.3"/><path d="m13 13 3.6 3.6"/>
+          </svg>
+          <input id="part-search" type="text" placeholder="Filter parts…" aria-label="Filter parts" autocomplete="off" spellcheck="false" />
+          <button id="part-search-clear" type="button" class="search-clear" hidden aria-label="Clear search">×</button>
+        </div>
+
+        <div id="region-pills" class="pill-strip"></div>
+
+        <div class="models-meta">
+          <span id="models-summary" class="meta-text">Scanning workspace…</span>
+          <button id="drawer-open-file" type="button" class="ghost-btn drawer-file-btn">Open File…</button>
+          <label id="hide-lfs-wrap" class="toggle-mini" title="Hide unpulled Git LFS pointer fixtures">
+            <input id="hide-lfs" type="checkbox" checked />
+            <span>Hide LFS</span>
+            <span id="lfs-count" class="lfs-cnt"></span>
+          </label>
+        </div>
+
+        <div id="model-list" class="model-list"></div>
+      </div>
+
+      <div id="tab-bodies" class="tab-pane" hidden>
+        <div class="bodies-bar">
+          <label class="toggle-mini">
+            <input id="show-mod" type="checkbox" checked />
+            <span>Modifiers</span>
+          </label>
+          <button id="bodies-show-all" type="button" class="ghost-btn">Show all</button>
+        </div>
+        <ul id="tree" class="body-tree"></ul>
+        <div id="info" class="body-info" hidden></div>
+      </div>
+    </aside>
+
+    <!-- CENTER 3D STUDIO VIEWPORT + FLOATING FROSTED HUD -->
+    <section id="stage">
+      <div id="view"></div>
+
+      <!-- Frosted centered loading indicator -->
+      <div id="loading" class="loading-pill" hidden>
+        <span class="spinner"></span>
+        <div class="loading-copy">
+          <div id="loading-title" class="loading-title">Loading part…</div>
+          <div id="loading-sub" class="loading-sub">Preparing geometry</div>
+        </div>
+        <button id="loading-cancel" type="button" class="ghost-btn">Cancel</button>
+      </div>
+
+      <!-- Coordinated Top HUD Row (never collides across phone / Duo / laptop / desktop!) -->
+      <div class="stage-top-hud">
+        <div id="mode-hint" class="mode-hint" hidden></div>
+
+        <div id="rev-bar" class="hud-pill rev-bar" hidden>
+          <span class="rev-live-tag"><span class="live-pulse"></span>Live</span>
+          <div id="rev-steps" class="rev-steps"></div>
+          <button id="rev-diff-btn" type="button" class="mini-btn" title="Toggle signed millimeter diff against previous snapshot">Diff</button>
+        </div>
+
+        <div id="part-nav" class="hud-pill part-nav" hidden>
+          <button id="nav-prev" type="button" class="hud-btn" title="Previous part (K or ↑)" aria-label="Previous part">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5 5.5 8 10 12.5"/></svg>
+          </button>
+          <span id="nav-pos" class="nav-pos">1 / 1</span>
+          <button id="nav-next" type="button" class="hud-btn" title="Next part (J or ↓)" aria-label="Next part">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Toast stack positioned cleanly below top HUD -->
+      <div id="toasts" class="toast-stack" aria-live="polite"></div>
+
+      <!-- Bottom-left CAD telemetry readout -->
+      <div id="telemetry" class="hud-pill telemetry" hidden>
+        <span id="tel-dims" class="tel-item tel-strong"></span>
+        <span class="tel-sep tel-opt-1"></span>
+        <span id="tel-vol" class="tel-item tel-opt-1"></span>
+        <span class="tel-sep tel-opt-2"></span>
+        <span id="tel-tris" class="tel-item tel-opt-2"></span>
+        <span class="tel-sep tel-opt-3"></span>
+        <span id="tel-rev" class="tel-item tel-dim tel-opt-3"></span>
+      </div>
+
+      <!-- Bottom-center contextual floating tool dock (Section / Explode / Measure) -->
+      <div id="tool-dock" class="hud-pill tool-dock" hidden>
+        <div id="dock-section" class="dock-row" hidden>
+          <span class="dock-label">Section</span>
+          <div class="mini-seg" id="sec-axes">
+            <button type="button" data-axis="x">X</button>
+            <button type="button" data-axis="y">Y</button>
+            <button type="button" data-axis="z">Z</button>
+          </div>
+          <input id="sec-pos" class="studio-range" type="range" min="0" max="1" step="0.002" value="0.5" aria-label="Section cut depth" />
+          <button id="sec-flip" type="button" class="mini-btn" title="Flip cut direction">Flip</button>
+          <span id="sec-val" class="dock-val"></span>
+          <button id="sec-close" type="button" class="hud-close" title="Disable section cut (X)">×</button>
+        </div>
+
+        <div id="dock-explode" class="dock-row" hidden>
+          <span class="dock-label">Explode</span>
+          <div class="mini-seg" id="exp-modes">
+            <button type="button" data-em="radial" class="on">Radial</button>
+            <button type="button" data-em="x">X</button>
+            <button type="button" data-em="y">Y</button>
+            <button type="button" data-em="z">Z</button>
+          </div>
+          <input id="explode" class="studio-range" type="range" min="0" max="1.5" step="0.01" value="0" aria-label="Explode factor" />
+          <span id="explode-val" class="dock-val">0%</span>
+          <span id="exp-single-note" class="dock-note" hidden>Single solid</span>
+          <button id="exp-reset" type="button" class="mini-btn">Reset</button>
+          <button id="exp-close" type="button" class="hud-close" title="Close explode bar (E)">×</button>
+        </div>
+
+        <div id="dock-measure" class="dock-row" hidden>
+          <span class="dock-label">Measure</span>
+          <div class="mini-seg" id="meas-kind">
+            <button type="button" data-k="distance" class="on" title="Two points with ΔX/Y/Z">Distance</button>
+            <button type="button" data-k="angle" title="Angle or gap between faces">Angle</button>
+          </div>
+          <span id="meas-msg" class="dock-val dock-meas">Tap two points</span>
+          <button id="meas-undo" type="button" class="mini-btn" title="Undo last measurement (Z)">Undo</button>
+          <button id="meas-clear" type="button" class="mini-btn" title="Clear all measurements">Clear</button>
+        </div>
+      </div>
+
+      <!-- Bottom-right camera preset & studio tool bar -->
+      <div id="cam-bar" class="hud-pill cam-bar">
+        <div class="cam-views" id="cam-views">
+          <button type="button" data-view="iso" title="Isometric view (1)">ISO</button>
+          <button type="button" data-view="front" title="Front view (2)">F</button>
+          <button type="button" data-view="back" title="Back view (3)">B</button>
+          <button type="button" data-view="left" title="Left view (4)">L</button>
+          <button type="button" data-view="right" title="Right view (5)">R</button>
+          <button type="button" data-view="top" title="Top view (6)">T</button>
+        </div>
+        <span class="cam-sep"></span>
+        <button id="fit" type="button" class="hud-btn" title="Fit model in view (F)" aria-label="Fit view">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 6.5V3h3.5M15 6.5V3h-3.5M3 11.5V15h3.5M15 11.5V15h-3.5"/>
+          </svg>
+        </button>
+        <button id="btn-section" type="button" class="hud-btn" title="Section cut plane (X)" aria-label="Section cut">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2.5 9h13"/><path d="M5 5.5 9 3l4 2.5v2H5v-2Z" opacity=".45"/><path d="M5 10.5h8v2L9 15l-4-2.5v-2Z"/>
+          </svg>
+        </button>
+        <button id="btn-explode" type="button" class="hud-btn" title="Explode assembly (E)" aria-label="Explode">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 3l3.5 3.5M3 3h3M3 3v3M15 3l-3.5 3.5M15 3h-3M15 3v3M3 15l3.5-3.5M3 15h3M3 15v-3M15 15l-3.5-3.5M15 15h-3M15 15v-3"/>
+          </svg>
+        </button>
+        <button id="btn-turntable" type="button" class="hud-btn" title="Toggle turntable spin" aria-label="Turntable">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14.5 9a5.5 5.5 0 1 1-1.6-3.9"/><path d="M14.5 3.5v2.6h-2.6"/>
+          </svg>
+        </button>
+      </div>
+    </section>
+
+    <!-- RIGHT SIDEBAR: COMMENTS + PRINT CHECKS + LIVE AGENT STUDIO -->
+    <aside id="right" class="panel panel-right">
+      <div class="panel-tabs three-col" id="right-tabs">
+        <button type="button" data-rtab="comments" class="on">Pins <span id="tab-open-count" class="tab-cnt"></span></button>
+        <button type="button" data-rtab="checks">Checks <span id="tab-check-dot" class="live-dot" hidden></span></button>
+        <button type="button" data-rtab="agent">Agent <span id="tab-agent-dot" class="live-dot green" hidden></span></button>
+      </div>
+
+      <!-- Comments Pane -->
+      <div id="rtab-comments" class="tab-pane">
+        <div class="comments-head">
+          <div class="mini-seg" id="filter-pills">
+            <button type="button" data-filter="open" class="on">Open</button>
+            <button type="button" data-filter="all">All</button>
+            <button type="button" data-filter="part">Body</button>
+          </div>
+          <div class="author-wrap" title="Click to change reviewer name">
+            <button id="author-pill" type="button" class="author-pill">
+              <span class="author-dot"></span>
+              <span id="author-name">Joey</span>
+            </button>
+            <input id="author-input" type="text" class="author-input" maxlength="32" hidden />
+          </div>
+        </div>
+
+        <form id="composer" class="composer" hidden>
+          <span class="card-port" aria-hidden="true"></span>
+          <div class="composer-head">
+            <span class="composer-badge">+</span>
+            <div class="composer-target" id="c-target"></div>
+          </div>
+          <div class="sev-pills" id="c-sev">
+            <button type="button" data-v="blocker">Blocker</button>
+            <button type="button" data-v="major" class="on">Major</button>
+            <button type="button" data-v="minor">Minor</button>
+            <button type="button" data-v="note">Note</button>
+          </div>
+          <textarea id="c-text" rows="3" placeholder="Describe the issue or observation…" required></textarea>
+          <textarea id="c-fix" rows="2" placeholder="Suggested fix or target dimension (optional)"></textarea>
+          <div class="composer-foot">
+            <span class="kbd-hint">⌘↵ to pin</span>
+            <div class="composer-acts">
+              <button class="btn-ghost" type="button" id="c-cancel">Cancel</button>
+              <button class="btn-primary" type="submit">Pin Note</button>
+            </div>
+          </div>
+        </form>
+
+        <ol id="comments" class="comment-list"></ol>
+
+        <div class="panel-foot-wrap">
+          <button id="dispatch-pins-btn" type="button" class="dispatch-btn" hidden>
+            <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 2.5 11 7l4.5 2L11 11 9 15.5 7 11 2.5 9 7 7 9 2.5Z"/>
+            </svg>
+            <span id="dispatch-pins-label">Send Open Pins to Agent</span>
+          </button>
+          <div class="panel-foot">
+            <button class="btn-subtle" type="button" id="export">Export JSON</button>
+            <label class="btn-subtle">Import JSON<input id="import" type="file" accept=".json" hidden /></label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Print Checks Pane -->
+      <div id="rtab-checks" class="tab-pane checks-pane" hidden>
+        <div class="check-grid" id="check-cards">
+          <button type="button" class="check-card on" data-check="">
+            <div class="cc-top"><span class="cc-dot cc-off"></span><strong>Standard Shaded</strong></div>
+            <span class="cc-desc">Studio material rendering without heatmap overlay</span>
+          </button>
+          <button type="button" class="check-card" data-check="overhang">
+            <div class="cc-top"><span class="cc-dot cc-over"></span><strong>Overhang Angle</strong></div>
+            <span class="cc-desc">Highlight downward faces exceeding print angle limit</span>
+          </button>
+          <button type="button" class="check-card" data-check="wall">
+            <div class="cc-top"><span class="cc-dot cc-wall"></span><strong>Wall Thickness</strong></div>
+            <span class="cc-desc">Ray-cast thin-wall inspection via WebGPU / CPU</span>
+          </button>
+          <button type="button" class="check-card" data-check="distance">
+            <div class="cc-top"><span class="cc-dot cc-diff"></span><strong>Revision Diff</strong></div>
+            <span class="cc-desc">Signed surface deviation against a captured baseline</span>
+          </button>
+        </div>
+
+        <div class="chk-controls">
+          <div id="chk-th-overhang" class="chk-param" hidden>
+            <div class="param-row">
+              <span>Max overhang angle</span>
+              <span class="param-input"><input id="th-overhang" type="number" min="20" max="80" step="1" value="45" />°</span>
+            </div>
+            <input id="th-overhang-range" class="studio-range" type="range" min="20" max="80" step="1" value="45" />
+          </div>
+
+          <div id="chk-th-wall" class="chk-param" hidden>
+            <div class="param-row">
+              <span>Thin wall threshold</span>
+              <span class="param-input"><input id="th-wall" type="number" min="0.2" max="10" step="0.1" value="1.2" /> mm</span>
+            </div>
+            <input id="th-wall-range" class="studio-range" type="range" min="0.4" max="6" step="0.1" value="1.2" />
+          </div>
+
+          <div id="chk-th-distance" class="chk-param" hidden>
+            <div class="param-row">
+              <span>Deviation scale</span>
+              <span class="param-input">± <input id="th-dist" type="number" min="0.05" max="20" step="0.05" value="0.5" /> mm</span>
+            </div>
+            <input id="th-dist-range" class="studio-range" type="range" min="0.1" max="5" step="0.05" value="0.5" />
+            <div class="baseline-box">
+              <button id="chk-base" type="button" class="btn-subtle">Capture current as baseline</button>
+              <div id="chk-base-info" class="meta-text">No baseline captured yet</div>
+            </div>
+          </div>
+
+          <div id="chk-progress" class="chk-progress" hidden>
+            <div id="chk-progress-bar" class="chk-progress-bar"></div>
+          </div>
+
+          <div id="chk-legend" class="chk-legend" hidden>
+            <div class="bar"></div>
+            <div class="ticks"></div>
+          </div>
+
+          <div class="chk-foot">
+            <div id="chk-msg" class="meta-text">Select a print check to analyze visible bodies.</div>
+            <button id="chk-run" type="button" class="btn-subtle" hidden>Recompute</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Agent Studio Pane -->
+      <div id="rtab-agent" class="tab-pane agent-pane" hidden>
+        <div class="agent-top">
+          <div class="agent-providers" id="agent-providers"></div>
+          <div class="agent-bar-row">
+            <button id="agent-copy-ctx" type="button" class="ctx-launch-btn" title="1-click copy structured CAD handoff for any external agent">
+              <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="6" y="6" width="9" height="9" rx="1.8"/><path d="M12 6V4.5A1.8 1.8 0 0 0 10.2 2.7H4.5A1.8 1.8 0 0 0 2.7 4.5v5.7A1.8 1.8 0 0 0 4.5 12H6"/>
+              </svg>
+              <span>Copy Handoff</span>
+              <span id="ctx-badge" class="ctx-badge"></span>
+            </button>
+            <button id="agent-open-handoff" type="button" class="mini-btn" title="Export Context Details (H)">Details</button>
+            <button id="agent-new" type="button" class="mini-btn" title="Start a fresh chat (keeps design context)">New</button>
+          </div>
+          <label class="agent-ctx-pill" title="Include live geometry, pins, measurements, git state & constraints on new turns">
+            <input id="agent-attach-ctx" type="checkbox" checked />
+            <span id="agent-ctx-summary">Attach current part &amp; context packet</span>
+          </label>
+          <div id="handoff-banner" class="handoff-banner" hidden>
+            <span id="handoff-banner-text"></span>
+            <button id="handoff-banner-open" type="button" class="mini-btn on">Inspect</button>
+          </div>
+        </div>
+
+        <div id="agent-feed" class="agent-feed">
+          <div class="agent-welcome">
+            <div class="aw-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3 14.6 9.4 21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3Z"/>
+              </svg>
+            </div>
+            <strong>Iterate directly on this model</strong>
+            <p>Pin spots on the 3D part or ask your connected agent below. Updated exports reload in place with automatic before/after diff.</p>
+            <div class="agent-quick-chips" id="agent-quick">
+              <button type="button" data-q="fix-pins">Address open pins &amp; re-export</button>
+              <button type="button" data-q="inspect">Review geometry &amp; printability</button>
+            </div>
+          </div>
+        </div>
+
+        <form id="agent-form" class="agent-composer">
+          <textarea id="agent-input" rows="2" placeholder="Ask your connected agent… (↵ send · ⇧↵ newline)"></textarea>
+          <div class="agent-composer-foot">
+            <span id="agent-status-text" class="meta-text">Ready</span>
+            <div class="composer-acts">
+              <button id="agent-stop" type="button" class="btn-danger" hidden>Stop</button>
+              <button id="agent-send" type="submit" class="btn-primary">Run</button>
+            </div>
+          </div>
+        </form>
       </div>
     </aside>
   </main>
-  <div id="drop">Drop a 3MF, STL or GLB</div>
-  <script type="module" src="/src/main.ts"></script>
+
+  <!-- Full-viewport 60fps SVG Bezier Callout Tether (bridges 3D pin -> active comment/composer card) -->
+  <svg id="tether-layer" class="tether-layer" aria-hidden="true">
+    <path id="tether-glow" class="tether-glow" d="" />
+    <path id="tether-line" class="tether-line" d="" />
+    <circle id="tether-src" class="tether-dot" cx="0" cy="0" r="3.2" />
+    <circle id="tether-dst" class="tether-dot dst" cx="0" cy="0" r="4" />
+  </svg>
+
+  <div id="backdrop" class="backdrop" hidden></div>
+
+  <div id="drop" class="drop-overlay">
+    <div class="drop-card">
+      <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M18 6 29 12.2v11.6L18 30 7 23.8V12.2L18 6Z"/>
+        <path d="M18 18v12m0-12 11-5.8M18 18 7 12.2"/>
+      </svg>
+      <strong>Drop CAD file to inspect</strong>
+      <span>Supports STL, STEP, 3MF, and GLB</span>
+    </div>
+  </div>
+
+  <div id="shortcuts-modal" class="modal-overlay" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+      <div class="modal-head">
+        <h3>Keyboard Shortcuts</h3>
+        <button id="shortcuts-close" type="button" class="hud-close" aria-label="Close">×</button>
+      </div>
+      <div class="keys-grid">
+        <div class="keys-col">
+          <h4>Modes &amp; Navigation</h4>
+          <div class="key-row"><kbd>S</kbd><span>Select &amp; orbit mode</span></div>
+          <div class="key-row"><kbd>C</kbd><span>Pin comment mode</span></div>
+          <div class="key-row"><kbd>M</kbd><span>Measure mode</span></div>
+          <div class="key-row"><kbd>Z</kbd><span>Undo measurement</span></div>
+          <div class="key-row"><kbd>J</kbd> / <kbd>K</kbd><span>Next / previous part</span></div>
+          <div class="key-row"><kbd>/</kbd><span>Filter parts search</span></div>
+          <div class="key-row"><kbd>Esc</kbd><span>Cancel pin / exit mode</span></div>
+        </div>
+        <div class="keys-col">
+          <h4>Camera &amp; Studio</h4>
+          <div class="key-row"><kbd>F</kbd><span>Fit model to viewport</span></div>
+          <div class="key-row"><kbd>1</kbd>–<kbd>6</kbd><span>Iso, Front, Back, Left, Right, Top</span></div>
+          <div class="key-row"><kbd>X</kbd><span>Toggle section cut plane</span></div>
+          <div class="key-row"><kbd>E</kbd><span>Toggle explode dock</span></div>
+          <div class="key-row"><kbd>G</kbd><span>Toggle crease edge overlay</span></div>
+          <div class="key-row"><kbd>W</kbd><span>Toggle mesh wireframe</span></div>
+          <div class="key-row"><kbd>B</kbd><span>Toggle light / dark stage</span></div>
+          <div class="key-row"><kbd>H</kbd><span>Export Context Details</span></div>
+          <div class="key-row"><kbd>?</kbd><span>Toggle keyboard shortcuts</span></div>
+          <div class="key-row"><kbd>[</kbd> / <kbd>]</kbd><span>Toggle left / right panels</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Power-User Export Context Details Modal -->
+  <div id="handoff-modal" class="modal-overlay" hidden>
+    <div class="handoff-card" role="dialog" aria-modal="true" aria-label="Export Context Details">
+      <div class="handoff-head">
+        <div class="handoff-title-grp">
+          <span class="handoff-icon">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 5.5H5a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h7.5a2 2 0 0 0 2-2v-2"/><path d="M9.5 10.5 16.5 3.5m0 0h-4.5m4.5 0V8"/>
+            </svg>
+          </span>
+          <div>
+            <h3>Export Context Details</h3>
+            <div id="ho-subtitle" class="meta-text">Automatic on provider switch — customize or export .tandemcad/handoff/HANDOFF.md here</div>
+          </div>
+        </div>
+        <button id="handoff-close" type="button" class="hud-close" aria-label="Close">×</button>
+      </div>
+
+      <div class="handoff-body">
+        <div class="ho-left">
+          <div class="ho-section">
+            <h4>Quick Intent (Optional)</h4>
+            <p class="ho-madlib">
+              Next agent should focus on
+              <input id="ho-intent-do" type="text" class="ho-blank" placeholder="e.g. widening the M4 bores & checking rim wall" />
+              while preserving
+              <input id="ho-intent-keep" type="text" class="ho-blank" placeholder="e.g. 66 mm OD & mounting pattern" />.
+            </p>
+            <div class="meta-text">TandemCAD automatically infers before→after 3D geometry deltas, CAD script diffs, measurements, and pins.</div>
+          </div>
+
+          <details class="ho-advanced">
+            <summary>Customize packet sections &amp; saved rules</summary>
+            <div class="ho-adv-inner">
+              <div class="ho-checks" id="ho-sections">
+                <label class="ho-toggle"><input type="checkbox" data-sec="git" checked /><span>Git &amp; Matched CAD Sources</span><span id="ho-cnt-git" class="ho-cnt"></span></label>
+                <label class="ho-toggle"><input type="checkbox" data-sec="geom" checked /><span>Geometry, Deltas &amp; Measurements</span><span id="ho-cnt-geom" class="ho-cnt"></span></label>
+                <label class="ho-toggle"><input type="checkbox" data-sec="openPins" checked /><span>Open Spatial Pins</span><span id="ho-cnt-open" class="ho-cnt"></span></label>
+                <label class="ho-toggle"><input type="checkbox" data-sec="resolvedPins" checked /><span>Locked Decisions (Resolved Pins)</span><span id="ho-cnt-res" class="ho-cnt"></span></label>
+                <label class="ho-toggle"><input type="checkbox" data-sec="journal" checked /><span>Cross-Agent Session Journal</span><span id="ho-cnt-journal" class="ho-cnt"></span></label>
+                <label class="ho-toggle"><input type="checkbox" data-sec="snapshot" /><span>Viewport PNG Snapshot (opt-in)</span></label>
+              </div>
+
+              <div class="ho-section">
+                <div class="ho-sec-head">
+                  <h4>Pinned Design Constraints</h4>
+                  <span class="meta-text">Saved per part</span>
+                </div>
+                <div id="ho-constraints" class="ho-constraints"></div>
+                <form id="ho-constraint-form" class="ho-add-row">
+                  <input id="ho-constraint-input" type="text" placeholder="Add rule (e.g. M4 bolt circle 54 mm) &amp; Enter" />
+                  <button type="submit" class="mini-btn">Add</button>
+                </form>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div class="ho-right">
+          <div class="ho-preview-head">
+            <span class="ho-prev-title">Structured Handoff Markdown</span>
+            <span id="ho-tokens" class="ho-tokens">~0 tokens</span>
+            <button id="ho-refresh" type="button" class="mini-btn" title="Re-scan git status & source files">Refresh</button>
+          </div>
+          <pre id="ho-preview" class="ho-preview"></pre>
+        </div>
+      </div>
+
+      <div class="handoff-foot">
+        <span id="ho-saved-note" class="meta-text">Writes to .tandemcad/handoff/ (gitignored, readable by any CLI agent)</span>
+        <div class="composer-acts">
+          <button id="ho-save-disk" type="button" class="btn-subtle">Save HANDOFF.md</button>
+          <button id="ho-copy" type="button" class="btn-primary">Copy Markdown</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./src/main.ts"></script>
 </body>
 </html>

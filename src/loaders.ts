@@ -12,7 +12,7 @@ const STEP_GENERATORS = ['tandemcad step2glb'];
 
 const baseName = (n: string) => n.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, '');
 
-export async function loadModel(buf: ArrayBuffer, fileName: string): Promise<Loaded> {
+export async function loadModel(buf: ArrayBuffer, fileName: string, signal?: AbortSignal): Promise<Loaded> {
   const ext = fileName.toLowerCase().split('.').pop();
   if (ext === '3mf') return { root: load3MF(buf, baseName(fileName)), upAxis: 'z' };
   if (ext === 'stl') {
@@ -27,7 +27,7 @@ export async function loadModel(buf: ArrayBuffer, fileName: string): Promise<Loa
     return { root, upAxis: 'z' };
   }
   if (ext === 'step' || ext === 'stp') {
-    const glb = await convertStep(buf, fileName);
+    const glb = await convertStep(buf, fileName, signal);
     const loaded = await loadGlb(glb, fileName);
     return { ...loaded, note: 'converted from STEP' };
   }
@@ -61,7 +61,7 @@ async function loadGlb(buf: ArrayBuffer, fileName: string): Promise<Loaded> {
 export let nativeStepConverter: ((path: string) => Promise<ArrayBuffer>) | null = null;
 export const setNativeStepConverter = (f: (path: string) => Promise<ArrayBuffer>) => { nativeStepConverter = f; };
 
-async function convertStep(buf: ArrayBuffer, fileName: string): Promise<ArrayBuffer> {
+async function convertStep(buf: ArrayBuffer, fileName: string, signal?: AbortSignal): Promise<ArrayBuffer> {
   if (nativeStepConverter) return nativeStepConverter(fileName);
   let res: Response;
   const tok = typeof sessionStorage !== 'undefined' ? (sessionStorage.getItem('tandemcad:token') || '') : '';
@@ -69,8 +69,9 @@ async function convertStep(buf: ArrayBuffer, fileName: string): Promise<ArrayBuf
   const base = typeof document !== 'undefined' && document.baseURI ? document.baseURI : 'http://localhost/';
   const url = new URL(`api/step2glb?name=${encodeURIComponent(fileName.split(/[\\/]/).pop()!)}`, base).toString();
   try {
-    res = await fetch(url, { method: 'POST', headers, body: buf });
-  } catch {
+    res = await fetch(url, { method: 'POST', headers, body: buf, signal });
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') throw err;
     throw new Error('STEP files need the local server (npm run dev). Or convert with tools/step2glb and open the GLB.');
   }
   if (res.status === 401) throw new Error('STEP conversion requires token: open with #token=<TANDEMCAD_API_TOKEN>');

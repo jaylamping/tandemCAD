@@ -17,7 +17,8 @@ type Item = {
   label: CSS2DObject;
 };
 
-const COLOR = 0xffe14d;
+const COLOR_DARK = 0xffe14d;
+const COLOR_LIGHT = 0x1d4ed8;
 
 /** Persistent measurements: point to point (with ΔX/Y/Z) and angle / gap between two faces. */
 export class MeasureTool {
@@ -28,10 +29,20 @@ export class MeasureTool {
   private items: Item[] = [];
   private pending: Anchor | null = null;
   private pendingDot: THREE.Mesh | null = null;
+  private lineColor = COLOR_DARK;
   /** Scene -> CAD axes (undoes the Z-up pivot rotation) so Δx/Δy/Δz match the CAD frame. */
   toCad = new THREE.Quaternion();
   /** Scene-size hint so markers stay readable on both a 5 mm clip and a 2 m frame. */
   markerSize = 1;
+
+  setStageTheme(theme: 'dark' | 'light') {
+    this.lineColor = theme === 'light' ? COLOR_LIGHT : COLOR_DARK;
+    if (this.pendingDot) (this.pendingDot.material as THREE.MeshBasicMaterial).color.setHex(this.lineColor);
+    for (const it of this.items) {
+      (it.line.material as THREE.LineBasicMaterial).color.setHex(this.lineColor);
+      for (const d of it.dots) (d.material as THREE.MeshBasicMaterial).color.setHex(this.lineColor);
+    }
+  }
 
   private anchor(h: Hit): Anchor {
     const pt = h.snapped ?? h.world;
@@ -51,7 +62,7 @@ export class MeasureTool {
     return `${f(d.length())} mm  (Δx ${f(Math.abs(c.x))} · Δy ${f(Math.abs(c.y))} · Δz ${f(Math.abs(c.z))})`;
   }
   private dot() {
-    const d = new THREE.Mesh(new THREE.SphereGeometry(this.markerSize), new THREE.MeshBasicMaterial({ color: COLOR, depthTest: false }));
+    const d = new THREE.Mesh(new THREE.SphereGeometry(this.markerSize), new THREE.MeshBasicMaterial({ color: this.lineColor, depthTest: false }));
     d.renderOrder = 10;
     return d;
   }
@@ -81,7 +92,7 @@ export class MeasureTool {
     this.dropPending();
     const dots = [this.dot(), this.dot()];
     const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
-      new THREE.LineBasicMaterial({ color: COLOR, depthTest: false }));
+      new THREE.LineBasicMaterial({ color: this.lineColor, depthTest: false }));
     line.renderOrder = 10;
     line.frustumCulled = false;
     const el = document.createElement('div');
@@ -160,6 +171,14 @@ export class MeasureTool {
   }
 
   get count() { return this.items.length; }
+
+  /** Snapshot of all active 3D measurements for Context Packet / Agent Handoff. */
+  entries(): Array<{ kind: MeasureKind; text: string }> {
+    return this.items.map((it) => ({
+      kind: it.kind,
+      text: it.label.element.textContent || '',
+    })).filter((e) => e.text.length > 0);
+  }
 
   private dispose(it: Item) {
     this.group.remove(it.line, it.label);
