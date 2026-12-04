@@ -2463,8 +2463,14 @@ $('#agent-stop').onclick = async () => {
 
 const agentForm = $<HTMLFormElement>('#agent-form');
 const agentInput = $<HTMLTextAreaElement>('#agent-input');
+const resizeAgentInput = () => {
+  agentInput.style.height = 'auto';
+  agentInput.style.height = `${Math.min(150, Math.max(54, agentInput.scrollHeight))}px`;
+};
+agentInput.addEventListener('input', resizeAgentInput);
 agentInput.addEventListener('keydown', (e) => {
-  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+  if (e.isComposing) return;
+  if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     agentForm.requestSubmit();
   }
@@ -2474,6 +2480,7 @@ agentForm.onsubmit = (e) => {
   const txt = agentInput.value.trim();
   if (!txt) return;
   agentInput.value = '';
+  resizeAgentInput();
   void runAgentPrompt(txt);
 };
 
@@ -2497,6 +2504,7 @@ $('#dispatch-pins-btn').onclick = () => {
   openRightPanel();
   const openN = current?.doc.comments.filter((c) => !isClosed(c)).length ?? 0;
   agentInput.value = `Claim and fix all ${openN} open review pin${openN === 1 ? '' : 's'} on this part, rebuild and re-export the updated model in place, and update each pin status to proposed.`;
+  resizeAgentInput();
   agentInput.focus();
 };
 
