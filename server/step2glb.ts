@@ -5,10 +5,10 @@
 // assembly without doing any CAD work itself. Results are cached by the STEP's
 // SHA-256, so re-opening the same revision is instant.
 //
-// Python: set TANDEMCAD_PYTHON to the interpreter that has cadquery-ocp installed,
-// otherwise "python3" (or "python" on Windows) from PATH.
+// Python resolution: TANDEMCAD_PYTHON if set; otherwise probes python3/python for OCP+numpy,
+// and falls back to `uv run --python 3.12 --with cadquery-ocp --with numpy python` if uv is installed.
 import type { Plugin, Connect } from 'vite';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -19,12 +19,36 @@ import { checkBearer } from './workspace.ts';
 const here = dirname(fileURLToPath(import.meta.url));
 const script = resolve(here, '../tools/step2glb/step2glb.py');
 const cacheDir = resolve(here, '../node_modules/.cache/step2glb');
-const python = process.env.TANDEMCAD_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
 // a new converter version gets a fresh cache
 const scriptHash = createHash('sha256').update(readFileSync(script)).digest('hex').slice(0, 12);
 const MAX_BYTES = 512 * 1024 * 1024;
 
 const inflight = new Map<string, Promise<string>>();
+
+type Runner = { cmd: string; prefix: string[] };
+let resolvedRunner: Runner | null = null;
+
+function resolveRunner(): Runner {
+  if (resolvedRunner) return resolvedRunner;
+  if (process.env.TANDEMCAD_PYTHON) {
+    resolvedRunner = { cmd: process.env.TANDEMCAD_PYTHON, prefix: [] };
+    return resolvedRunner;
+  }
+  const py = process.platform === 'win32' ? 'python' : 'python3';
+  const probe = spawnSync(py, ['-c', 'import OCP, numpy'], { stdio: 'ignore', timeout: 5000 });
+  if (probe.status === 0) {
+    resolvedRunner = { cmd: py, prefix: [] };
+    return resolvedRunner;
+  }
+  const uvCmd = process.platform === 'win32' ? 'uv.exe' : 'uv';
+  const uvProbe = spawnSync(uvCmd, ['--version'], { stdio: 'ignore', timeout: 3000 });
+  if (uvProbe.status === 0) {
+    resolvedRunner = { cmd: uvCmd, prefix: ['run', '--python', '3.12', '--with', 'cadquery-ocp', '--with', 'numpy', 'python'] };
+    return resolvedRunner;
+  }
+  resolvedRunner = { cmd: py, prefix: [] };
+  return resolvedRunner;
+}
 
 function readBody(req: Connect.IncomingMessage): Promise<Buffer> {
   return new Promise((ok, fail) => {
@@ -41,11 +65,12 @@ function readBody(req: Connect.IncomingMessage): Promise<Buffer> {
 }
 
 function run(args: string[]): Promise<void> {
+  const { cmd, prefix } = resolveRunner();
   return new Promise((ok, fail) => {
-    const p = spawn(python, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = spawn(cmd, [...prefix, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
     let err = '';
     p.stderr.on('data', (d) => { err += d; });
-    p.on('error', (e) => fail(new Error(`could not start ${python}: ${e.message}. Install Python 3 and "pip install -r tools/step2glb/requirements.txt", or set TANDEMCAD_PYTHON.`)));
+    p.on('error', (e) => fail(new Error(`could not start ${cmd}: ${e.message}. Install Python 3 and "pip install -r tools/step2glb/requirements.txt", or set TANDEMCAD_PYTHON.`)));
     p.on('close', (code) => (code === 0 ? ok() : fail(new Error(err.trim().split('\n').slice(-6).join('\n') || `exit ${code}`))));
   });
 }
