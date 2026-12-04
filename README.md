@@ -23,13 +23,16 @@ Keyboard: `S` select, `C` comment, `M` measure, `F` fit, `Z` undo measurement, `
 Serve any local CAD repository so you can inspect physical prints on your phone and write pins straight into `<repo>/.tandemcad/reviews/<path>.json`:
 
 ```bash
-TANDEMCAD_WORKSPACE=/path/to/product-repo npm run preview -- --host 127.0.0.1 --port 4173
-# Expose over Tailscale HTTPS (no browser crypto.subtle needed; server computes SHA-256):
+TANDEMCAD_WORKSPACE=/path/to/product-repo TANDEMCAD_API_TOKEN=<secret> \
+  npm run preview -- --host 127.0.0.1 --port 4173
+# Expose over Tailscale HTTPS (works at / or under /review/; server computes SHA-256):
 tailscale serve --bg --https=443 --set-path /review http://127.0.0.1:4173
+# Open on phone (token is saved to sessionStorage and stripped from the URL):
+#   https://<your-node>.ts.net/review/#token=<secret>
 ```
 
-- Always pin defects on **model-frame STL/STEP exports** (mm, unshifted origin) when feeding coordinates back to CAD scripts—slicer-reoriented 3MF plate files have transformed coordinates.
-- Set `TANDEMCAD_API_TOKEN=<secret>` to require bearer authentication on `/api/workspace*`.
+- Always pin defects on **STL/STEP exports** (mm, unshifted origin) when feeding coordinates back to CAD scripts—`anchor.p`/`anchor.n` are in **part-local mm** (exact 1:1 for single-part exports; apply the named instance transform for multi-part assemblies). Slicer-reoriented 3MF plate files have transformed coordinates.
+- When `TANDEMCAD_API_TOKEN` is set, both `/api/workspace*` and `/api/step2glb` require `Authorization: Bearer <secret>`.
 
 ## Repository Boundaries & Integration (3-Repo Architecture)
 
@@ -47,12 +50,17 @@ One document per reviewed file. `part` is the node path inside the file; `anchor
 
 ```json
 {
-  "schema": 1,
-  "file": "designs/arm/upper_arm.3mf",
+  "schema": 2,
+  "modelId": "m1a2b3c4",
+  "file": "cad/exports/arm/upper_arm.stl",
+  "revisions": [
+    { "sha": "343b3a01a976b27121880ab823e57ccace0408a774690d262fec2b1de11ac7f7", "seen": "2026-11-08T04:00:31.543Z" }
+  ],
+  "version": 1,
   "comments": [
     {
       "id": "mw7b10s71cex",
-      "part": "upper_arm/upper_arm",
+      "part": "upper_arm",
       "anchor": { "p": [43.105, -16.86, 33.277], "n": [-0.089, -0.455, 0.886] },
       "severity": "major",
       "text": "Support scar on this face when printed on its side.",
@@ -60,6 +68,7 @@ One document per reviewed file. `part` is the node path inside the file; `anchor
       "status": "open",
       "author": "Joey",
       "created": "2026-11-08T04:00:31.543Z",
+      "updated": "2026-11-08T04:00:31.543Z",
       "rev": "343b3a01a976b27121880ab823e57ccace0408a774690d262fec2b1de11ac7f7"
     }
   ]

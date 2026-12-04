@@ -47,8 +47,9 @@ pub fn read_review(file: &Path, loose_dir: &Path, loose_key: &str) -> io::Result
 
 const AGENT_GUIDE: &str = include_str!("agent_guide.md");
 
-/// Atomic write (temp file, then rename). The first time a workspace gets a `.tandemcad/` folder it also
-/// gets a `.gitignore` containing `*` (reviews are not committed unless you remove it) and `AGENTS.md`.
+/// Atomic write (unique temp file + rename) using the shared cross-process `<path>.lock` protocol.
+/// The first time a workspace gets a `.tandemcad/` folder it also gets a `.gitignore` containing `*`
+/// (reviews are not committed unless you remove it) and `AGENTS.md`.
 pub fn write_review(file: &Path, loose_dir: &Path, loose_key: &str, json: &str) -> io::Result<PathBuf> {
     let p = review_path(file, loose_dir, loose_key);
     if let Some(root) = workspace_root(file) {
@@ -60,9 +61,47 @@ pub fn write_review(file: &Path, loose_dir: &Path, loose_key: &str, json: &str) 
         }
     }
     if let Some(parent) = p.parent() { fs::create_dir_all(parent)?; }
-    let tmp = p.with_extension("json.tmp");
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, &p)?;
+    let lock_path = PathBuf::from(format!("{}.lock", p.display()));
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let lock_token = format!("{}:{now_ns}", std::process::id());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(mut lf) => {
+                use std::io::Write;
+                let _ = writeln!(lf, "{lock_token}");
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::metadata(&lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().map(|d| d.as_secs() > 30).unwrap_or(false) {
+                            let _ = fs::remove_file(&lock_path);
+                        }
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for review lock"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let tmp = PathBuf::from(format!("{}.{}.{now_ns}.tmp", p.display(), std::process::id()));
+    let write_res = fs::write(&tmp, json).and_then(|_| fs::rename(&tmp, &p));
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    if let Ok(cur) = fs::read_to_string(&lock_path) {
+        if cur.lines().next() == Some(lock_token.as_str()) {
+            let _ = fs::remove_file(&lock_path);
+        }
+    }
+    write_res?;
     Ok(p)
 }
 

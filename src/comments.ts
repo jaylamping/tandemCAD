@@ -14,13 +14,19 @@ export class LocalStore implements CommentStore {
   async save(doc: ReviewDoc) { doc.version += 1; localStorage.setItem(`review:${doc.file}`, JSON.stringify(doc)); }
 }
 
+function apiUrl(baseUrl: string, relApi: string): string {
+  if (baseUrl) return `${baseUrl.replace(/\/$/, '')}/${relApi.replace(/^\//, '')}`;
+  const base = typeof document !== 'undefined' && document.baseURI ? document.baseURI : 'http://localhost/';
+  return new URL(relApi.replace(/^\//, ''), base).toString();
+}
+
 export class HttpWorkspaceStore implements CommentStore {
   private baseUrl: string;
   private token: string;
 
-  constructor(baseUrl = '', token = '') {
-    this.baseUrl = baseUrl.replace(/\/$/, '');
+  constructor(token = '', baseUrl = '') {
     this.token = token;
+    this.baseUrl = baseUrl;
   }
 
   private headers(json = false): Record<string, string> {
@@ -31,7 +37,7 @@ export class HttpWorkspaceStore implements CommentStore {
   }
 
   async load(file: string, sha?: string, size?: number): Promise<ReviewDoc> {
-    const url = `${this.baseUrl}/api/workspace/review?path=${encodeURIComponent(file)}`;
+    const url = apiUrl(this.baseUrl, `api/workspace/review?path=${encodeURIComponent(file)}`);
     const res = await fetch(url, { headers: this.headers() });
     if (!res.ok) throw new Error(`Could not load workspace review for ${file} (${res.status})`);
     const body = await res.json();
@@ -41,13 +47,17 @@ export class HttpWorkspaceStore implements CommentStore {
   }
 
   async save(doc: ReviewDoc): Promise<void> {
-    const url = `${this.baseUrl}/api/workspace/review?path=${encodeURIComponent(doc.file)}`;
+    const url = apiUrl(this.baseUrl, `api/workspace/review?path=${encodeURIComponent(doc.file)}`);
     const res = await fetch(url, {
       method: 'PUT',
       headers: this.headers(true),
       body: JSON.stringify(doc),
     });
-    if (!res.ok) throw new Error(`Could not save workspace review for ${doc.file} (${res.status})`);
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try { const j = await res.json(); if (j?.error) detail = `${j.error} (${res.status})`; } catch { /* ignore */ }
+      throw new Error(`Could not save workspace review for ${doc.file}: ${detail}`);
+    }
     const body = await res.json();
     if (body.doc) Object.assign(doc, upgradeDoc(body.doc, doc.file));
   }
