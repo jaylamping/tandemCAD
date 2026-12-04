@@ -169,18 +169,12 @@ let lastCheckReport: { kind: Check; text: string } | null = null;
 const author = () => localStorage.getItem('review:author') || 'Joey';
 
 // ---------- formatting helpers ----------
-const ACRONYMS = new Set(['RS00', 'RS01', 'RS02', 'RS03', 'RS04', 'CAD', 'STL', 'STEP', 'GLB', '3MF', 'PCB', 'IMU', 'LED', 'USB', 'HDMI', 'PETG', 'PLA', 'ABS', 'ASA', 'TPU', 'DOF', 'ROM', 'CNC', 'M2', 'M3', 'M4', 'M5', 'M6', 'M8']);
-
-function humanizeToken(raw: string): string {
-  return raw
+function formatFilename(name: string): string {
+  return name
     .replace(/\.[^.]+$/, '')
     .split(/[_\-\s]+/)
     .filter(Boolean)
-    .map((w) => {
-      const up = w.toUpperCase();
-      if (ACRONYMS.has(up) || /^V\d+$/.test(up)) return up;
-      return w.charAt(0).toUpperCase() + w.slice(1);
-    })
+    .map((w) => (/^[a-z]{1,4}\d+$/i.test(w) ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1)))
     .join(' ');
 }
 
@@ -189,11 +183,11 @@ function regionOfFolder(folder: string): string {
   const segs = folder.split('/').filter(Boolean);
   const meaningful = segs.filter((s) => !['cad', 'exports', 'export', 'models', 'parts', 'stl', 'step', 'out', 'dist'].includes(s.toLowerCase()));
   if (meaningful.length >= 2 && ['reference', 'ref', 'vendor', 'fixtures', 'archive'].includes(meaningful[0].toLowerCase())) {
-    const prefix = meaningful[0].toLowerCase() === 'reference' ? 'Ref' : humanizeToken(meaningful[0]);
-    return `${prefix} · ${humanizeToken(meaningful[meaningful.length - 1])}`;
+    const prefix = meaningful[0].toLowerCase() === 'reference' ? 'Ref' : formatFilename(meaningful[0]);
+    return `${prefix} · ${formatFilename(meaningful[meaningful.length - 1])}`;
   }
   const pick = meaningful[meaningful.length - 1] ?? segs[segs.length - 1] ?? 'Root';
-  return humanizeToken(pick);
+  return formatFilename(pick);
 }
 
 function regionOrder(region: string): number {
@@ -295,7 +289,7 @@ function rebuildEntries() {
         stem,
         folder,
         region: regionOfFolder(folder),
-        displayName: humanizeToken(file),
+        displayName: formatFilename(file),
         all: [],
         isAllLfs: true,
       };
@@ -529,7 +523,7 @@ function updateHeaderPart() {
   const folderEl = $('#part-folder');
   folderEl.textContent = folderLabel;
   folderEl.hidden = !folderLabel;
-  $('#part-title').textContent = current.entry ? current.entry.displayName : humanizeToken(current.title);
+  $('#part-title').textContent = current.entry ? current.entry.displayName : formatFilename(current.title);
   document.title = `${$('#part-title').textContent} — TandemCAD Studio`;
 
   const fmtEl = $('#fmt-switch');
@@ -588,7 +582,7 @@ async function openBuffer(
   const preserveCamera = !!opts?.preserveCamera;
   const isLiveUpdate = !!opts?.isLiveUpdate;
   const ext = (path.split('.').pop() || '').toLowerCase();
-  const display = entry ? entry.displayName : humanizeToken(title);
+  const display = entry ? entry.displayName : formatFilename(title);
   if (!isLiveUpdate) {
     showLoading(
       display,
@@ -787,7 +781,7 @@ async function openUrl(item: RawModel, entry?: ModelEntry, opts?: { preserveCame
   const abort = new AbortController();
   activeAbort = abort;
 
-  const display = entry ? entry.displayName : humanizeToken(item.title);
+  const display = entry ? entry.displayName : formatFilename(item.title);
   if (!isLiveUpdate) {
     showLoading(display, `Fetching ${item.ext.toUpperCase()} (${fmtBytes(item.size) || 'stream'})…`);
   }
@@ -2652,7 +2646,7 @@ function updateAgentContextSummary() {
   const openN = current.doc.comments.filter((c) => !isClosed(c)).length;
   const measN = viewer.measure.count;
   const rulesN = workspaceCtx?.handoff.constraints.length ?? 0;
-  const parts = [current.entry ? current.entry.displayName : humanizeToken(current.title)];
+  const parts = [current.entry ? current.entry.displayName : formatFilename(current.title)];
   if (openN > 0) parts.push(`${openN} pin${openN === 1 ? '' : 's'}`);
   if (measN > 0) parts.push(`${measN} meas`);
   if (rulesN > 0) parts.push(`${rulesN} rule${rulesN === 1 ? '' : 's'}`);
@@ -2661,7 +2655,7 @@ function updateAgentContextSummary() {
 
 function compileHandoffMarkdown(goal = '', opts = handoffOpts): string {
   const lines: string[] = [];
-  const name = current ? (current.entry ? current.entry.displayName : humanizeToken(current.title)) : 'Workspace';
+  const name = current ? (current.entry ? current.entry.displayName : formatFilename(current.title)) : 'Workspace';
   lines.push(`# TandemCAD Design Handoff — ${name}`);
   lines.push('');
 
