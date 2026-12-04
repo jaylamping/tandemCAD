@@ -48,6 +48,7 @@ pub fn read_review(file: &Path, loose_dir: &Path, loose_key: &str) -> io::Result
 const AGENT_GUIDE: &str = include_str!("agent_guide.md");
 
 /// Atomic write (unique temp file + rename) using the shared cross-process `<path>.lock` protocol.
+#[cfg(test)]
 pub fn write_review(file: &Path, loose_dir: &Path, loose_key: &str, json: &str) -> io::Result<PathBuf> {
     write_review_cas(file, loose_dir, loose_key, json, None)
 }
@@ -132,7 +133,7 @@ pub fn write_review_cas(
                 Err(e) => return Err(e),
             };
             if cur != exp {
-                return Err(io::Error::new(io::ErrorKind::Other, "REVIEW_CONFLICT: review changed on disk"));
+                return Err(io::Error::other("REVIEW_CONFLICT: review changed on disk"));
             }
         }
         let tmp = PathBuf::from(format!("{}.{}.{now_ns}.tmp", p.display(), std::process::id()));
