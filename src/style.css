@@ -408,6 +408,7 @@ body.collapse-right .panel-right { border-left-color: transparent; }
   padding: 2px 6px;
   border-radius: var(--radius-pill);
 }
+.tab-cnt:empty { display: none; }
 .panel-tabs button.on .tab-cnt { color: var(--accent-hi); background: var(--accent-soft); }
 .live-dot {
   width: 7px;

@@ -2445,14 +2445,40 @@ $('#agent-copy-ctx').onclick = async () => {
   toast('Copied part + pin context to clipboard', 'ok', undefined, 2600);
 };
 
+function bindQuickChips() {
+  for (const b of $$<HTMLButtonElement>('#agent-quick button')) {
+    b.onclick = () => {
+      const q = b.dataset.q;
+      if (q === 'fix-pins') {
+        void runAgentPrompt('Claim and address all open review pins on this part, rebuild and re-export the updated STL/STEP in place, and mark each pin proposed with a summary.');
+      } else if (q === 'inspect') {
+        agentMode = 'plan';
+        for (const o of $$<HTMLButtonElement>('#agent-mode button')) o.classList.toggle('on', o.dataset.amode === 'plan');
+        void runAgentPrompt('Audit the CAD script for this part for printability, fastener clearances, thin walls, and overhang risks, and summarize concrete fixes.');
+      } else if (q === 'chamfer') {
+        void runAgentPrompt('Add clean 0.6 mm lead-in chamfers on exposed mating/fastener edges of this part, verify geometry is watertight, and re-export in place.');
+      }
+    };
+  }
+}
+
 $('#agent-new').onclick = () => {
   if (selectedProvider) delete agentSessions[selectedProvider];
+  agentInput.value = '';
+  resizeAgentInput();
   const feed = $('#agent-feed');
   feed.innerHTML = `<div class="agent-welcome">
     <div class="aw-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 14.6 9.4 21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3Z"/></svg></div>
     <strong>Fresh agent session ready</strong>
     <p>Ask for CAD edits, tolerance fixes, or printability checks. Re-exported files stream live into the viewport.</p>
+    <div class="agent-quick-chips" id="agent-quick">
+      <button type="button" data-q="fix-pins">Fix open pins &amp; re-export</button>
+      <button type="button" data-q="inspect">Audit tolerances &amp; printability</button>
+      <button type="button" data-q="chamfer">Add 0.6 mm lead-in chamfers</button>
+    </div>
   </div>`;
+  bindQuickChips();
+  agentInput.focus();
   toast('Started new agent session', 'info', undefined, 1800);
 };
 
@@ -2484,20 +2510,7 @@ agentForm.onsubmit = (e) => {
   void runAgentPrompt(txt);
 };
 
-for (const b of $$<HTMLButtonElement>('#agent-quick button')) {
-  b.onclick = () => {
-    const q = b.dataset.q;
-    if (q === 'fix-pins') {
-      void runAgentPrompt('Claim and address all open review pins on this part, rebuild and re-export the updated STL/STEP in place, and mark each pin proposed with a summary.');
-    } else if (q === 'inspect') {
-      agentMode = 'plan';
-      for (const o of $$<HTMLButtonElement>('#agent-mode button')) o.classList.toggle('on', o.dataset.amode === 'plan');
-      void runAgentPrompt('Audit the CAD script for this part for printability, fastener clearances, thin walls, and overhang risks, and summarize concrete fixes.');
-    } else if (q === 'chamfer') {
-      void runAgentPrompt('Add clean 0.6 mm lead-in chamfers on exposed mating/fastener edges of this part, verify geometry is watertight, and re-export in place.');
-    }
-  };
-}
+bindQuickChips();
 
 $('#dispatch-pins-btn').onclick = () => {
   setRightTab('agent');
