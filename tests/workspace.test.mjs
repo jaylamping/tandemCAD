@@ -170,4 +170,16 @@ test('mergeDocs preserves concurrent agent replies and human close decisions ove
   assert.equal(merged.comments[0].status, 'fixed');
   assert.equal(merged.comments[0].thread?.length, 1);
   assert.equal(merged.comments[0].thread?.[0].text, 'Checking wall thickness');
+
+  // Even when an agent leaves status `open` and only appends a newer reply, human `fixed` still wins.
+  const openWithNewerReply = upgradeDoc({
+    schema: 2, modelId: 'm1', file: 'arm.stl', revisions: [], version: 2,
+    comments: [{
+      ...base, status: 'open', updated: '2026-12-04T00:06:00Z',
+      thread: [{ by: 'agent-2', at: '2026-12-04T00:06:00Z', text: 'Re-measured bore' }],
+    }],
+  }, 'arm.stl');
+  const merged2 = mergeDocs(openWithNewerReply, phone);
+  assert.equal(merged2.comments[0].status, 'fixed');
+  assert.equal(merged2.comments[0].thread?.[0].text, 'Re-measured bore');
 });

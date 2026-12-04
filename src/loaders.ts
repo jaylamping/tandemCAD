@@ -64,11 +64,16 @@ export const setNativeStepConverter = (f: (path: string) => Promise<ArrayBuffer>
 async function convertStep(buf: ArrayBuffer, fileName: string): Promise<ArrayBuffer> {
   if (nativeStepConverter) return nativeStepConverter(fileName);
   let res: Response;
+  const tok = typeof sessionStorage !== 'undefined' ? (sessionStorage.getItem('tandemcad:token') || '') : '';
+  const headers: Record<string, string> = tok ? { authorization: `Bearer ${tok}` } : {};
+  const base = typeof document !== 'undefined' && document.baseURI ? document.baseURI : 'http://localhost/';
+  const url = new URL(`api/step2glb?name=${encodeURIComponent(fileName.split(/[\\/]/).pop()!)}`, base).toString();
   try {
-    res = await fetch(`api/step2glb?name=${encodeURIComponent(fileName.split(/[\\/]/).pop()!)}`, { method: 'POST', body: buf });
+    res = await fetch(url, { method: 'POST', headers, body: buf });
   } catch {
     throw new Error('STEP files need the local server (npm run dev). Or convert with tools/step2glb and open the GLB.');
   }
+  if (res.status === 401) throw new Error('STEP conversion requires token: open with #token=<TANDEMCAD_API_TOKEN>');
   if (res.status === 404) throw new Error('STEP files need the local server (npm run dev). Or convert with tools/step2glb and open the GLB.');
   if (!res.ok) throw new Error(`STEP conversion failed: ${(await res.text()).slice(0, 300)}`);
   return res.arrayBuffer();

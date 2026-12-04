@@ -23,9 +23,10 @@ Keyboard: `S` select, `C` comment, `M` measure, `F` fit, `Z` undo measurement, `
 Serve any local CAD repository so you can inspect physical prints on your phone and write pins straight into `<repo>/.tandemcad/reviews/<path>.json`:
 
 ```bash
+npm run build
 TANDEMCAD_WORKSPACE=/path/to/product-repo TANDEMCAD_API_TOKEN=<secret> \
   npm run preview -- --host 127.0.0.1 --port 4173
-# Expose over Tailscale HTTPS (works at / or under /review/; server computes SHA-256):
+# Expose over Tailscale HTTPS (use built preview above for `/review` subpath mounts; Vite dev serves assets from `/`):
 tailscale serve --bg --https=443 --set-path /review http://127.0.0.1:4173
 # Open on phone (token is saved to sessionStorage and stripped from the URL):
 #   https://<your-node>.ts.net/review/#token=<secret>

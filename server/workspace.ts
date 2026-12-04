@@ -27,6 +27,7 @@ const MAX_SCAN_FILES = 1000;
 const MAX_PATH_DEPTH = 16;
 const LOCK_STALE_MS = 30_000;
 const LOCK_TIMEOUT_MS = 10_000;
+const LFS_PREFIX = 'version https://git-lfs.github.com/spec/v1';
 
 export interface WorkspaceModel {
   path: string;
@@ -53,13 +54,18 @@ export class HttpError extends Error {
   }
 }
 
-/** Reject any symlink component between realRoot and targetPath (including existing parents and leaf). */
+/** Reject any symlink component between realRoot and targetPath (including dangling symlinks). */
 function assertNoSymlinkComponents(realRoot: string, relSegments: string[]): void {
   let cur = realRoot;
   for (const seg of relSegments) {
     cur = join(cur, seg);
-    if (!existsSync(cur)) break;
-    const lst = lstatSync(cur);
+    let lst;
+    try {
+      lst = lstatSync(cur);
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') break;
+      throw err;
+    }
     if (lst.isSymbolicLink()) {
       throw new HttpError(403, `symlink component rejected: ${seg}`);
     }
@@ -110,14 +116,16 @@ export function reviewFilePath(realRoot: string, safeRel: string): string {
   return abs;
 }
 
-/** Shared cross-process O_EXCL lock protocol (<rpath>.lock) also used by cad-daddy Python and Tauri Rust. */
+/** Shared cross-process O_EXCL lock protocol (<rpath>.lock) also used by cad-daddy Python and Tauri Rust.
+ *  Stale-lock recovery is serialized behind an exclusive `<rpath>.lock.reclaim` guard and uses single-fd fstat. */
 async function withCrossProcessReviewLock<T>(rpath: string, fn: () => Promise<T>): Promise<T> {
   const lockPath = `${rpath}.lock`;
+  const reclaimPath = `${rpath}.lock.reclaim`;
   const token = `${process.pid}:${randomBytes(8).toString('hex')}`;
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   await mkdir(dirname(rpath), { recursive: true });
 
-  while (true) {
+  const createLock = async (): Promise<boolean> => {
     try {
       const flags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY;
       const fh = await open(lockPath, flags, 0o600);
@@ -126,25 +134,52 @@ async function withCrossProcessReviewLock<T>(rpath: string, fn: () => Promise<T>
       } finally {
         await fh.close();
       }
-      break;
+      return true;
     } catch (err: any) {
-      if (err?.code !== 'EEXIST') throw err;
-      try {
-        const st = await stat(lockPath);
-        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          const staleText = await readFile(lockPath, 'utf-8').catch(() => '');
-          const staleTok = staleText.split('\n')[0] || '';
-          const checkText = await readFile(lockPath, 'utf-8').catch(() => '');
-          if (!staleTok || (checkText.split('\n')[0] || '') === staleTok) {
-            await unlink(lockPath).catch(() => {});
-          }
-        }
-      } catch { /* vanished concurrently */ }
-      if (Date.now() >= deadline) {
-        throw new HttpError(409, `timed out waiting for review lock ${basename(lockPath)}`);
-      }
-      await new Promise((r) => setTimeout(r, 25));
+      if (err?.code === 'EEXIST') return false;
+      throw err;
     }
+  };
+
+  while (true) {
+    if (await createLock()) break;
+    let acquiredViaReclaim = false;
+    try {
+      const rf = await open(reclaimPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+      await rf.close();
+      try {
+        let isStale = false;
+        try {
+          const lf = await open(lockPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+          try {
+            const st = await lf.stat();
+            isStale = Date.now() - st.mtimeMs > LOCK_STALE_MS;
+          } finally {
+            await lf.close();
+          }
+        } catch { /* vanished concurrently */ }
+        if (isStale) {
+          await unlink(lockPath).catch(() => {});
+          acquiredViaReclaim = await createLock();
+        }
+      } finally {
+        await unlink(reclaimPath).catch(() => {});
+      }
+    } catch (rerr: any) {
+      if (rerr?.code === 'EEXIST') {
+        try {
+          const rst = await stat(reclaimPath);
+          if (Date.now() - rst.mtimeMs > LOCK_STALE_MS * 2) {
+            await unlink(reclaimPath).catch(() => {});
+          }
+        } catch { /* vanished */ }
+      }
+    }
+    if (acquiredViaReclaim) break;
+    if (Date.now() >= deadline) {
+      throw new HttpError(409, `timed out waiting for review lock ${basename(lockPath)}`);
+    }
+    await new Promise((r) => setTimeout(r, 25));
   }
 
   try {
@@ -337,23 +372,52 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
 
       if (ep === 'file' && req.method === 'GET') {
         const { rel, abs } = resolveSafeModelPath(realRoot, url.searchParams.get('path') || '');
-        if (!existsSync(abs)) throw new HttpError(404, `model not found: ${rel}`);
-        const st = await stat(abs);
-        if (!st.isFile()) throw new HttpError(400, `not a file: ${rel}`);
-        const lfs = await isLfsPointerFile(abs, st.size);
-        const sha = lfs ? '' : await cachedSha256(abs, st.size, Math.round(st.mtimeMs));
-        res.statusCode = 200;
-        res.setHeader('content-type', contentTypeFor(rel));
-        res.setHeader('content-length', String(st.size));
-        res.setHeader('x-content-type-options', 'nosniff');
-        res.setHeader('cache-control', 'no-store');
-        if (sha) res.setHeader('x-content-sha256', sha);
-        await new Promise<void>((ok, fail) => {
-          const rs = createReadStream(abs);
-          rs.on('error', fail);
-          res.on('finish', ok);
-          rs.pipe(res);
-        });
+        let fh;
+        try {
+          fh = await open(abs, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+        } catch (err: any) {
+          if (err?.code === 'ENOENT') throw new HttpError(404, `model not found: ${rel}`);
+          if (err?.code === 'ELOOP') throw new HttpError(403, `symlink rejected: ${rel}`);
+          throw err;
+        }
+        try {
+          const st = await fh.stat();
+          if (!st.isFile()) throw new HttpError(400, `not a file: ${rel}`);
+          // Compute LFS check and SHA-256 directly from this opened file handle so header and body match the same inode.
+          let lfs = false;
+          if (st.size < 512) {
+            const head = Buffer.alloc(Math.min(st.size, 64));
+            await fh.read(head, 0, head.length, 0);
+            lfs = head.toString('utf-8').startsWith(LFS_PREFIX);
+          }
+          let sha = '';
+          if (!lfs) {
+            const h = createHash('sha256');
+            const chunk = Buffer.alloc(65536);
+            let pos = 0;
+            while (pos < st.size) {
+              const { bytesRead } = await fh.read(chunk, 0, Math.min(chunk.length, st.size - pos), pos);
+              if (bytesRead <= 0) break;
+              h.update(chunk.subarray(0, bytesRead));
+              pos += bytesRead;
+            }
+            sha = h.digest('hex');
+          }
+          res.statusCode = 200;
+          res.setHeader('content-type', contentTypeFor(rel));
+          res.setHeader('content-length', String(st.size));
+          res.setHeader('x-content-type-options', 'nosniff');
+          res.setHeader('cache-control', 'no-store');
+          if (sha) res.setHeader('x-content-sha256', sha);
+          await new Promise<void>((ok, fail) => {
+            const rs = fh.createReadStream({ start: 0, autoClose: false });
+            rs.on('error', fail);
+            res.on('finish', ok);
+            rs.pipe(res);
+          });
+        } finally {
+          await fh.close().catch(() => {});
+        }
         return;
       }
 
@@ -389,10 +453,16 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
               reviewFilePath(realRoot, rel);
               const tandemDir = join(realRoot, '.tandemcad');
               await mkdir(tandemDir, { recursive: true });
-              const gitignorePath = join(tandemDir, '.gitignore');
-              if (!existsSync(gitignorePath)) await writeFile(gitignorePath, '*\n', 'utf-8');
-              const guidePath = join(tandemDir, 'AGENTS.md');
-              if (!existsSync(guidePath)) await writeFile(guidePath, guideText, 'utf-8');
+              const writeMetaOnce = async (name: string, content: string) => {
+                assertNoSymlinkComponents(realRoot, ['.tandemcad', name]);
+                try {
+                  await writeFile(join(tandemDir, name), content, { encoding: 'utf-8', flag: 'wx' });
+                } catch (err: any) {
+                  if (err?.code !== 'EEXIST') throw err;
+                }
+              };
+              await writeMetaOnce('.gitignore', '*\n');
+              await writeMetaOnce('AGENTS.md', guideText);
               await mkdir(dirname(rpath), { recursive: true });
               const realParent = realpathSync(dirname(rpath));
               const rootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;

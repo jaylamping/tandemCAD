@@ -60,14 +60,22 @@ export class ReviewStore implements CommentStore {
   async save(doc: ReviewDoc) {
     const file = docPath.get(doc);
     if (!file) throw new Error('review doc was not opened through this store');
-    // another writer (an agent) may have changed the file since we loaded it; versions can tie while
-    // contents differ, so always merge by comment id
-    const raw = await invoke<string | null>('load_review', { file });
-    const disk = raw ? upgradeDoc(JSON.parse(raw), doc.file) : null;
-    const next = disk ? mergeDocs(disk, doc) : doc;
-    next.version = Math.max(disk?.version ?? 0, doc.version) + 1;
-    await invoke('save_review', { file, json: JSON.stringify(next, null, 2) + '\n' });
-    if (next !== doc) Object.assign(doc, next);
+    // Compare-and-swap retry loop: Rust checks expectedRaw under `<path>.lock` before replacing,
+    // so a concurrent `cad review` or browser save is merged cleanly instead of overwritten.
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const raw = await invoke<string | null>('load_review', { file });
+      const disk = raw ? upgradeDoc(JSON.parse(raw), doc.file) : null;
+      const next = disk ? mergeDocs(disk, doc) : doc;
+      next.version = Math.max(disk?.version ?? 0, doc.version) + 1;
+      try {
+        await invoke('save_review', { file, json: JSON.stringify(next, null, 2) + '\n', expectedRaw: raw ?? '' });
+        if (next !== doc) Object.assign(doc, next);
+        return;
+      } catch (err) {
+        if (String(err).includes('REVIEW_CONFLICT') && attempt < 5) continue;
+        throw err;
+      }
+    }
   }
 
   /** The doc as it is on disk now (null if there is none yet). */

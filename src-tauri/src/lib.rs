@@ -39,11 +39,13 @@ fn load_review(app: AppHandle, file: String) -> Res<Option<String>> {
     reviews::read_review(Path::new(&file), &dir, &key).map_err(err)
 }
 
-/// Atomic write; the first write in a workspace also creates `.tandemcad/.gitignore` and `AGENTS.md`.
+/// Atomic write with optional CAS guard under `<path>.lock`; the first write in a workspace also creates `.tandemcad/.gitignore` and `AGENTS.md`.
 #[tauri::command]
-fn save_review(app: AppHandle, file: String, json: String) -> Res<()> {
+fn save_review(app: AppHandle, file: String, json: String, expected_raw: Option<String>) -> Res<()> {
     let (dir, key) = loose(&app, &file)?;
-    reviews::write_review(Path::new(&file), &dir, &key, &json).map(|_| ()).map_err(err)
+    reviews::write_review_cas(Path::new(&file), &dir, &key, &json, expected_raw.as_deref())
+        .map(|_| ())
+        .map_err(err)
 }
 
 #[derive(Serialize)]

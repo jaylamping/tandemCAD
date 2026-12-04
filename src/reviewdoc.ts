@@ -131,6 +131,13 @@ export const isClosed = (c: Pick<ReviewComment, 'status'>) => c.status === 'fixe
 const stamp = (c: ReviewComment) => time(c.updated ?? c.created);
 const AGENT_ONLY_STATUSES = new Set<Status>(['claimed', 'proposed', 'suggested']);
 
+/** True when a comment's latest timestamp came solely from appending a thread reply (not a human reopen). */
+function isReplyOnlyOpen(c: ReviewComment): boolean {
+  if (c.status !== 'open' || !c.thread?.length) return false;
+  const lastAt = c.thread[c.thread.length - 1]?.at;
+  return Boolean(lastAt && c.updated && time(c.updated) === time(lastAt));
+}
+
 function mergeThreads(a?: ThreadEntry[], b?: ThreadEntry[]): ThreadEntry[] | undefined {
   const all = [...(a ?? []), ...(b ?? [])];
   if (!all.length) return undefined;
@@ -145,12 +152,13 @@ function mergeThreads(a?: ThreadEntry[], b?: ThreadEntry[]): ThreadEntry[] | und
 }
 
 function mergeTwoComments(disk: ReviewComment, mine: ReviewComment): ReviewComment {
-  // Enforce: an agent status (claimed/proposed/suggested) must never overwrite a human close (fixed/wontfix) due to clock skew.
+  // Enforce: neither an agent status (claimed/proposed/suggested) nor an agent reply-only `open` snapshot
+  // may overwrite a human close (fixed/wontfix) due to timestamps or clock skew.
   let winner: ReviewComment;
   let other: ReviewComment;
-  if (isClosed(disk) && AGENT_ONLY_STATUSES.has(mine.status)) {
+  if (isClosed(disk) && (AGENT_ONLY_STATUSES.has(mine.status) || isReplyOnlyOpen(mine))) {
     winner = disk; other = mine;
-  } else if (isClosed(mine) && AGENT_ONLY_STATUSES.has(disk.status)) {
+  } else if (isClosed(mine) && (AGENT_ONLY_STATUSES.has(disk.status) || isReplyOnlyOpen(disk))) {
     winner = mine; other = disk;
   } else if (stamp(mine) >= stamp(disk)) {
     winner = mine; other = disk;

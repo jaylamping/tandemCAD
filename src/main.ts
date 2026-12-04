@@ -401,13 +401,14 @@ function renderComments() {
 }
 async function act(c: ReviewComment, a: string) {
   if (!current) return;
-  const snapshot = JSON.stringify(current.doc);
+  const session = current;
+  const snapshot = JSON.stringify(session.doc);
   if (a === 'del') {
     if (!confirm('Delete this comment?')) return;
-    current.doc.comments = current.doc.comments.filter((x) => x !== c);
-    current.doc.deleted = [...(current.doc.deleted ?? []), c.id];
+    session.doc.comments = session.doc.comments.filter((x) => x !== c);
+    session.doc.deleted = [...(session.doc.deleted ?? []), c.id];
   } else if (a === 'link') {
-    setHash({ file: current.path, c: c.id });
+    setHash({ file: session.path, c: c.id });
     await navigator.clipboard?.writeText(location.href).catch(() => {});
     status('Link copied');
     return;
@@ -416,18 +417,21 @@ async function act(c: ReviewComment, a: string) {
   } else {
     const note = prompt(a === 'fixed' ? 'How was it fixed? (optional)' : 'Why not? (optional)') ?? undefined;
     c.status = a as 'fixed' | 'wontfix';
-    c.resolved = { by: author(), at: new Date().toISOString(), rev: current.sha, note: note || undefined };
+    c.resolved = { by: author(), at: new Date().toISOString(), rev: session.sha, note: note || undefined };
     c.updated = c.resolved.at;
   }
   try {
-    await current.store.save(current.doc);
+    await session.store.save(session.doc);
   } catch (err) {
-    Object.assign(current.doc, JSON.parse(snapshot));
-    status(`Save failed: ${(err as Error).message}`);
+    // Only roll back the doc we attempted to save; never overwrite a newly-opened model's `current.doc`.
+    Object.assign(session.doc, JSON.parse(snapshot));
+    if (current === session) status(`Save failed: ${(err as Error).message}`);
     return;
   }
-  buildTree();
-  renderComments();
+  if (current === session) {
+    buildTree();
+    renderComments();
+  }
 }
 function focusComment(id: string) {
   activeId = id;
