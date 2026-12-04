@@ -3,12 +3,12 @@ import { Viewer, Hit, Mode, type ExplodeMode } from './viewer';
 import { loadModel, sha256, setNativeStepConverter } from './loaders';
 import * as desktop from './desktop';
 import { PrintChecks, CancelledError, thresholds, legend, type Check } from './checks';
-import { LocalStore, CommentStore, ReviewDoc, ReviewComment, Severity, newId, fingerprint, mergeDocs, isClosed, upgradeDoc } from './comments';
+import { HttpWorkspaceStore, LocalStore, CommentStore, ReviewDoc, ReviewComment, Severity, newId, fingerprint, mergeDocs, isClosed, upgradeDoc } from './comments';
 
 const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector(s) as T;
 const viewer = new Viewer($('#view'));
 const checks = new PrintChecks(viewer);
-const store: CommentStore = desktop.isDesktop ? new desktop.ReviewStore() : new LocalStore();
+let store: CommentStore = desktop.isDesktop ? new desktop.ReviewStore() : new LocalStore();
 
 type LibItem = { title: string; path: string; url: string };
 let library: LibItem[] = [];
@@ -23,14 +23,14 @@ const status = (s: string) => ($('#status').textContent = s);
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 
 // ---------- loading ----------
-async function open(buf: ArrayBuffer, path: string, title = path.split(/[\\/]/).pop()!) {
+async function open(buf: ArrayBuffer, path: string, title = path.split(/[\\/]/).pop()!, serverSha?: string) {
   status(`Loading ${title}…`);
   const t0 = performance.now();
   let loaded;
   try { loaded = await loadModel(buf, path); }
   catch (e) { status(`${title}: ${(e as Error).message}`); return; }
   const { root, upAxis, rev, note } = loaded;
-  const sha = rev ?? await sha256(buf).catch(() => 'unhashed');
+  const sha = rev ?? serverSha ?? await sha256(buf).catch(() => 'unhashed');
   // Live reload of the same file: the model on screen becomes the baseline the new one is compared to.
   // Only when the bytes changed (an identical re-save must not replace the useful baseline), and
   // from the assembled, fully visible state so the comparison is not skewed by Explode / hidden parts.
@@ -65,10 +65,11 @@ async function open(buf: ArrayBuffer, path: string, title = path.split(/[\\/]/).
 async function openUrl(item: LibItem) {
   const res = await fetch(item.url);
   if (!res.ok) return status(`Could not fetch ${item.url} (${res.status})`);
+  const serverSha = res.headers.get('x-content-sha256') || undefined;
   const buf = await res.arrayBuffer();
   if (new TextDecoder().decode(buf.slice(0, 40)).startsWith('version https://git-lfs')) return status(`${item.title} is a Git LFS pointer, not the file`);
   setHash({ file: item.path });
-  await open(buf, item.path, item.title);
+  await open(buf, item.path, item.title, serverSha);
 }
 
 function setHash(p: Record<string, string>) {
@@ -77,20 +78,40 @@ function setHash(p: Record<string, string>) {
 }
 
 async function initLibrary() {
-  try {
-    // library.local.json (gitignored) wins in dev; library.json is what a deployment ships
-    for (const f of ['library.local.json', 'library.json']) {
-      const r = await fetch(f);
-      if (r.ok && (r.headers.get('content-type') || '').includes('json')) { library = (await r.json()).items; break; }
-    }
-  } catch { library = []; }
+  let workspaceActive = false;
+  if (!desktop.isDesktop) {
+    try {
+      const wr = await fetch('/api/workspace');
+      if (wr.ok && (wr.headers.get('content-type') || '').includes('json')) {
+        const w = await wr.json();
+        if (w.enabled) {
+          workspaceActive = true;
+          store = new HttpWorkspaceStore();
+          library = (w.models || []).map((m: { path: string; openComments?: number; isLfsPointer?: boolean }) => ({
+            title: `${m.path}${m.openComments ? ` (${m.openComments} open)` : ''}${m.isLfsPointer ? ' [LFS pointer]' : ''}`,
+            path: m.path,
+            url: `/api/workspace/file?path=${encodeURIComponent(m.path)}`,
+          }));
+        }
+      }
+    } catch { /* fall back to static library.json */ }
+  }
+  if (!workspaceActive) {
+    try {
+      // library.local.json (gitignored) wins in dev; library.json is what a deployment ships
+      for (const f of ['library.local.json', 'library.json']) {
+        const r = await fetch(f);
+        if (r.ok && (r.headers.get('content-type') || '').includes('json')) { library = (await r.json()).items; break; }
+      }
+    } catch { library = []; }
+  }
   const sel = $<HTMLSelectElement>('#library');
   for (const it of library) sel.add(new Option(it.title, it.path));
   sel.onchange = () => { const it = library.find((i) => i.path === sel.value); if (it) openUrl(it); };
   const want = new URLSearchParams(location.hash.slice(1)).get('file');
   const it = library.find((i) => i.path === want) || library[0];
   if (it) { sel.value = it.path; await openUrl(it); }
-  else status('Drop a 3MF, STEP, STL or GLB anywhere, or press File');
+  else status(workspaceActive ? 'No models found in workspace; export STL/STEP files or drop a file' : 'Drop a 3MF, STEP, STL or GLB anywhere, or press File');
 }
 
 // ---------- desktop: native open, drop, live reload ----------

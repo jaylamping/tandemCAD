@@ -14,9 +14,32 @@ A browser app for reviewing 3D parts and assemblies: open a file, spin it around
 - **Revisions:** the app hashes every file it opens (SHA-256). Each comment records the revision it was written against and is flagged "older rev" once the file changes.
 - Phone layout: Parts and Notes panels slide in from the sides.
 
-Comments are stored in the browser (localStorage) for now, with Export/Import JSON. Saving straight into a git repo is next.
+Comments are stored in `.tandemcad/reviews/<path>.json` in the workspace (both in the desktop app and in browser/phone workspace mode below), falling back to browser `localStorage` when opened standalone.
 
 Keyboard: `S` select, `C` comment, `M` measure, `F` fit, `Z` undo measurement, `Esc` cancel.
+
+## Phone / Browser Workspace Mode (Tailscale HTTPS or LAN)
+
+Serve any local CAD repository so you can inspect physical prints on your phone and write pins straight into `<repo>/.tandemcad/reviews/<path>.json`:
+
+```bash
+TANDEMCAD_WORKSPACE=/path/to/product-repo npm run preview -- --host 127.0.0.1 --port 4173
+# Expose over Tailscale HTTPS (no browser crypto.subtle needed; server computes SHA-256):
+tailscale serve --bg --https=443 --set-path /review http://127.0.0.1:4173
+```
+
+- Always pin defects on **model-frame STL/STEP exports** (mm, unshifted origin) when feeding coordinates back to CAD scripts—slicer-reoriented 3MF plate files have transformed coordinates.
+- Set `TANDEMCAD_API_TOKEN=<secret>` to require bearer authentication on `/api/workspace*`.
+
+## Repository Boundaries & Integration (3-Repo Architecture)
+
+`tandemCAD` is intentionally separate from CAD execution engines and product repositories:
+
+| Repo | Owns | Does NOT own |
+| --- | --- | --- |
+| **`tandemCAD`** *(this repo)* | 3D viewer (desktop Tauri + browser/phone), GPU print checks, STEP→GLB conversion, workspace HTTP review bridge (`server/workspace.ts`), and Schema 2 `.tandemcad/reviews/` contract. | CAD kernel automation, FEA solving, VM management, or product part designs. |
+| **[`cad-daddy`](https://github.com/jaylamping/cad-daddy)** | Env-agnostic `cad` CLI (`cad contract --json`), detached job runner, VM leases, CAD/FEA adapters, and `cad review` CLI for reading/claiming/proposing fixes on `.tandemcad/reviews/`. | Browser/phone 3D viewer or product designs. |
+| **Product repo** *(e.g. [`roark`](https://github.com/jaylamping/roark))* | Product source, `cad/` designs of record (Git LFS), build scripts, acceptance gates, and `.tandemcad/reviews/` pin files for those parts. | Copies of CAD engine tools or 3D viewer builds. |
 
 ## Comment format
 
