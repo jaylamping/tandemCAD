@@ -1,16 +1,21 @@
 // Vite plugin: provider-agnostic local coding agent bridge for TandemCAD Studio.
 //
-// Exposes (only when TANDEMCAD_WORKSPACE is set, protected by the same Bearer token):
-//   GET  */api/agent/providers -> detected local agent CLIs (agy, claude, codex)
+// Fail-closed security: only active when TANDEMCAD_WORKSPACE AND TANDEMCAD_API_TOKEN are set
+// (or TANDEMCAD_AGENT_ALLOW_NO_AUTH=1 for explicit local opt-in).
+// Exposes:
+//   GET  */api/agent/providers -> async-detected local agent CLIs (agy, claude, codex)
 //   POST */api/agent/run       -> streams normalized SSE events while an agent edits the workspace
-//   POST */api/agent/stop      -> terminates the active agent run
+//   POST */api/agent/stop      -> terminates the active agent process group
 import type { Plugin, Connect } from 'vite';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { basename } from 'node:path';
+import { promisify } from 'node:util';
 import type { ServerResponse } from 'node:http';
 import { checkBearer } from './workspace.ts';
+
+const execFileAsync = promisify(execFile);
 
 export type ProviderId = 'agy' | 'claude' | 'codex';
 
@@ -23,6 +28,9 @@ export interface ProviderInfo {
 }
 
 const MAX_BODY_BYTES = 256 * 1024;
+const MAX_STDOUT_BUF_BYTES = 256 * 1024;
+const MAX_RUN_MS = 12 * 60 * 1000;
+const PROVIDER_CACHE_TTL_MS = 30_000;
 
 const PROVIDER_DEFS: Array<{ id: ProviderId; name: string; binary: string }> = [
   { id: 'agy', name: 'Antigravity', binary: 'agy' },
@@ -30,25 +38,34 @@ const PROVIDER_DEFS: Array<{ id: ProviderId; name: string; binary: string }> = [
   { id: 'codex', name: 'Codex', binary: 'codex' },
 ];
 
-let cachedProviders: ProviderInfo[] | null = null;
+let cachedProviders: { ts: number; list: ProviderInfo[] } | null = null;
 
-function detectProviders(): ProviderInfo[] {
-  if (cachedProviders) return cachedProviders;
-  cachedProviders = PROVIDER_DEFS.map((def) => {
-    const r = spawnSync(def.binary, ['--version'], {
-      encoding: 'utf-8',
-      timeout: 3000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const ok = !r.error && r.status === 0;
-    const rawVer = (r.stdout || r.stderr || '').trim().split('\n')[0]?.trim();
-    return {
-      ...def,
-      available: ok,
-      version: ok && rawVer ? rawVer.slice(0, 48) : undefined,
-    };
-  });
-  return cachedProviders;
+async function detectProvidersAsync(): Promise<ProviderInfo[]> {
+  if (cachedProviders && Date.now() - cachedProviders.ts < PROVIDER_CACHE_TTL_MS) {
+    return cachedProviders.list;
+  }
+  const list = await Promise.all(
+    PROVIDER_DEFS.map(async (def): Promise<ProviderInfo> => {
+      try {
+        const { stdout, stderr } = await execFileAsync(def.binary, ['--version'], {
+          encoding: 'utf-8',
+          timeout: 3000,
+          maxBuffer: 64 * 1024,
+        });
+        const rawVer = (stdout || stderr || '').trim().split('\n')[0]?.trim();
+        return { ...def, available: true, version: rawVer ? rawVer.slice(0, 48) : undefined };
+      } catch {
+        return { ...def, available: false };
+      }
+    }),
+  );
+  cachedProviders = { ts: Date.now(), list };
+  return list;
+}
+
+class BodyError extends Error {
+  status: number;
+  constructor(status: number, msg: string) { super(msg); this.status = status; }
 }
 
 function readJsonBody(req: Connect.IncomingMessage): Promise<any> {
@@ -58,7 +75,7 @@ function readJsonBody(req: Connect.IncomingMessage): Promise<any> {
     req.on('data', (c: Buffer) => {
       total += c.length;
       if (total > MAX_BODY_BYTES) {
-        fail(new Error('request body too large'));
+        fail(new BodyError(413, 'request body too large'));
         req.destroy();
         return;
       }
@@ -68,21 +85,16 @@ function readJsonBody(req: Connect.IncomingMessage): Promise<any> {
       try {
         ok(JSON.parse(Buffer.concat(parts).toString('utf-8') || '{}'));
       } catch {
-        fail(new Error('invalid JSON body'));
+        fail(new BodyError(400, 'invalid JSON body'));
       }
     });
-    req.on('error', fail);
+    req.on('error', (err) => fail(new BodyError(400, err.message)));
   });
 }
 
 function matchAgentEndpoint(pathname: string): '' | 'providers' | 'run' | 'stop' {
-  const idx = pathname.indexOf('/api/agent');
-  if (idx === -1) return '';
-  const suffix = pathname.slice(idx);
-  if (suffix === '/api/agent/providers') return 'providers';
-  if (suffix === '/api/agent/run') return 'run';
-  if (suffix === '/api/agent/stop') return 'stop';
-  return '';
+  const m = pathname.match(/(?:^|\/)api\/agent\/(providers|run|stop)$/);
+  return (m?.[1] as 'providers' | 'run' | 'stop' | undefined) ?? '';
 }
 
 function summarizeToolInput(name: string, input: any): string {
@@ -102,17 +114,20 @@ function summarizeToolInput(name: string, input: any): string {
   return s.length > 96 ? s.slice(0, 93) + '…' : s;
 }
 
-function buildSpawnSpec(
+export function buildSpawnSpec(
   provider: ProviderId,
   prompt: string,
   mode: 'edit' | 'plan',
   sessionId?: string,
-): { cmd: string; args: string[] } {
+): { cmd: string; args: string[]; stdinText?: string } {
   const cleanSession = sessionId && /^[a-zA-Z0-9._:-]{4,128}$/.test(sessionId) ? sessionId : '';
+  // Guard leading-dash prompts from being parsed as CLI flags
+  const safePrompt = prompt.startsWith('-') ? ` ${prompt}` : prompt;
+
   if (provider === 'agy') {
     const args = [
       '-p',
-      prompt,
+      safePrompt,
       '--output-format',
       'stream-json',
       '--mode',
@@ -124,7 +139,7 @@ function buildSpawnSpec(
   if (provider === 'claude') {
     const args = [
       '-p',
-      prompt,
+      safePrompt,
       '--output-format',
       'stream-json',
       '--verbose',
@@ -135,31 +150,61 @@ function buildSpawnSpec(
     if (cleanSession) args.push('--resume', cleanSession);
     return { cmd: 'claude', args };
   }
-  // codex
-  const args = ['exec', '--json'];
-  if (mode !== 'plan') args.push('--full-auto');
-  args.push(prompt);
-  return { cmd: 'codex', args };
+  // codex-cli 0.174+: pass prompt via stdin (`-`) to avoid flag injection; use `exec resume` for follow-ups
+  if (cleanSession) {
+    return {
+      cmd: 'codex',
+      args: ['exec', 'resume', '--json', cleanSession, '-'],
+      stdinText: prompt,
+    };
+  }
+  return {
+    cmd: 'codex',
+    args: ['exec', '--json', '-s', mode === 'plan' ? 'read-only' : 'workspace-write', '-'],
+    stdinText: prompt,
+  };
+}
+
+function scrubChildEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' };
+  delete env.TANDEMCAD_API_TOKEN;
+  return env;
+}
+
+function killProcessGroup(proc: ChildProcess) {
+  const pid = proc.pid;
+  const send = (sig: NodeJS.Signals) => {
+    try {
+      if (pid && process.platform !== 'win32') process.kill(-pid, sig);
+      else proc.kill(sig);
+    } catch {
+      try { proc.kill(sig); } catch { /* already dead */ }
+    }
+  };
+  send('SIGTERM');
+  setTimeout(() => {
+    if (proc.exitCode === null) send('SIGKILL');
+  }, 2000).unref?.();
 }
 
 export function createAgentMiddleware(
   workspaceRoot: string | undefined,
-  opts: { apiToken?: string } = {},
+  opts: { apiToken?: string; allowNoAuth?: boolean } = {},
 ): Connect.NextHandleFunction {
   const configured = (workspaceRoot || '').trim();
   const realRoot = configured && existsSync(configured) ? realpathSync(configured) : '';
   const apiToken = (opts.apiToken || '').trim();
+  const allowNoAuth = !!opts.allowNoAuth || process.env.TANDEMCAD_AGENT_ALLOW_NO_AUTH === '1';
+  const agentEnabled = Boolean(realRoot && (apiToken || allowNoAuth));
 
-  let activeRun: { id: string; proc: ChildProcess; provider: ProviderId } | null = null;
+  let activeRun: { id: string; proc: ChildProcess | null; provider: ProviderId | null } | null = null;
 
-  function killActive() {
+  function killActiveById(runId?: string): boolean {
     if (!activeRun) return false;
-    const p = activeRun.proc;
+    if (runId && activeRun.id !== runId) return false;
+    const target = activeRun;
     activeRun = null;
-    try { p.kill('SIGTERM'); } catch { /* ignore */ }
-    setTimeout(() => {
-      try { if (p.exitCode === null) p.kill('SIGKILL'); } catch { /* ignore */ }
-    }, 2000).unref?.();
+    if (target.proc) killProcessGroup(target.proc);
     return true;
   }
 
@@ -175,45 +220,67 @@ export function createAgentMiddleware(
       res.end(JSON.stringify(obj) + '\n');
     };
 
-    if (!realRoot) {
+    if (!agentEnabled) {
       if (ep === 'providers' && req.method === 'GET') {
-        sendJson(200, { enabled: false, providers: [], running: false });
+        sendJson(200, {
+          enabled: false,
+          reason: !realRoot ? 'workspace_disabled' : 'token_required',
+          providers: [],
+          running: false,
+        });
         return;
       }
-      sendJson(404, { error: 'workspace mode is not enabled (set TANDEMCAD_WORKSPACE)' });
+      sendJson(realRoot ? 401 : 404, {
+        error: !realRoot
+          ? 'workspace mode is not enabled (set TANDEMCAD_WORKSPACE)'
+          : 'agent bridge requires TANDEMCAD_API_TOKEN (fail-closed)',
+      });
       return;
     }
 
-    if (!checkBearer(req, apiToken)) {
+    if (apiToken && !checkBearer(req, apiToken)) {
       sendJson(401, { error: 'unauthorized' });
       return;
     }
 
     if (ep === 'providers' && req.method === 'GET') {
+      const providers = await detectProvidersAsync();
       sendJson(200, {
         enabled: true,
         workspace: basename(realRoot),
         running: !!activeRun,
         activeRunId: activeRun?.id ?? null,
         activeProvider: activeRun?.provider ?? null,
-        providers: detectProviders(),
+        providers,
       });
       return;
     }
 
     if (ep === 'stop' && req.method === 'POST') {
-      sendJson(200, { stopped: killActive() });
+      sendJson(200, { stopped: killActiveById() });
       return;
     }
 
     if (ep === 'run' && req.method === 'POST') {
       if (activeRun) {
-        sendJson(409, { error: `An agent run (${activeRun.provider}) is already in progress. Stop it first.` });
+        sendJson(409, { error: `An agent run (${activeRun.provider || 'pending'}) is already in progress. Stop it first.` });
         return;
       }
+      // Reserve the execution slot synchronously BEFORE any await to prevent check-then-spawn races
+      const runId = randomBytes(6).toString('hex');
+      activeRun = { id: runId, proc: null, provider: null };
+      const releaseSlot = () => {
+        if (activeRun?.id === runId) activeRun = null;
+      };
+
       let body: any;
-      try { body = await readJsonBody(req); }
-      catch (e) { sendJson(400, { error: (e as Error).message }); return; }
+      try {
+        body = await readJsonBody(req);
+      } catch (e) {
+        releaseSlot();
+        sendJson(e instanceof BodyError ? e.status : 400, { error: (e as Error).message });
+        return;
+      }
 
       const provider = body.provider as ProviderId;
       const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
@@ -221,20 +288,29 @@ export function createAgentMiddleware(
       const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : undefined;
 
       if (!['agy', 'claude', 'codex'].includes(provider)) {
+        releaseSlot();
         sendJson(400, { error: 'unsupported provider' });
         return;
       }
       if (!prompt) {
+        releaseSlot();
         sendJson(400, { error: 'prompt is required' });
         return;
       }
-      const info = detectProviders().find((p) => p.id === provider);
+      const providers = await detectProvidersAsync();
+      const info = providers.find((p) => p.id === provider);
       if (!info?.available) {
+        releaseSlot();
         sendJson(400, { error: `${provider} CLI is not installed on this host` });
         return;
       }
 
-      const runId = randomBytes(6).toString('hex');
+      // Guard if /stop canceled us during async body/provider check
+      if (activeRun?.id !== runId) {
+        sendJson(409, { error: 'run was stopped before starting' });
+        return;
+      }
+
       const spec = buildSpawnSpec(provider, prompt, mode, sessionId);
       const t0 = Date.now();
 
@@ -245,15 +321,20 @@ export function createAgentMiddleware(
       res.setHeader('x-accel-buffering', 'no');
 
       const writeSse = (sr: ServerResponse, event: string, data: Record<string, unknown>) => {
-        if (sr.writableEnded) return;
+        if (sr.writableEnded || sr.destroyed) return;
         try { sr.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch { /* ignore */ }
       };
 
       const proc = spawn(spec.cmd, spec.args, {
-        cwd: resolve(realRoot),
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
+        cwd: realRoot,
+        detached: process.platform !== 'win32',
+        stdio: [spec.stdinText != null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        env: scrubChildEnv(),
       });
+      if (spec.stdinText != null && proc.stdin) {
+        proc.stdin.end(spec.stdinText, 'utf-8');
+      }
+
       activeRun = { id: runId, proc, provider };
       writeSse(res, 'started', { runId, provider, mode });
 
@@ -261,19 +342,19 @@ export function createAgentMiddleware(
       let emittedDelta = false;
       let stdoutBuf = '';
       let stderrTail = '';
+      let lastLogTs = 0;
+      let finished = false;
       const seenToolIds = new Set<string>();
 
       const handleJsonLine = (obj: any) => {
         if (!obj || typeof obj !== 'object') return;
 
-        // Capture session / conversation / thread id for multi-turn continuation
         const sid = obj.session_id || obj.conversation_id || obj.thread_id || obj.sessionId || obj.conversationId;
         if (typeof sid === 'string' && sid && sid !== discoveredSession) {
           discoveredSession = sid;
           writeSse(res, 'session', { sessionId: sid });
         }
 
-        // Claude / Antigravity partial stream delta
         if (obj.type === 'stream_event' && obj.event) {
           const ev = obj.event;
           if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && typeof ev.delta.text === 'string') {
@@ -289,7 +370,6 @@ export function createAgentMiddleware(
           }
         }
 
-        // Direct delta envelopes (e.g. agy stream-json variants)
         if (typeof obj.delta === 'string' && obj.delta) {
           emittedDelta = true;
           writeSse(res, 'text', { delta: obj.delta });
@@ -301,7 +381,6 @@ export function createAgentMiddleware(
           return;
         }
 
-        // Assistant message blocks (Claude / Antigravity)
         if (obj.type === 'assistant' && obj.message && Array.isArray(obj.message.content)) {
           for (const blk of obj.message.content) {
             if (blk?.type === 'tool_use') {
@@ -318,7 +397,6 @@ export function createAgentMiddleware(
           return;
         }
 
-        // Generic tool_call / tool_use events
         if (obj.type === 'tool_use' || obj.type === 'tool_call') {
           const name = obj.name || obj.tool || 'tool';
           const detail = summarizeToolInput(name, obj.input || obj.arguments || obj.params);
@@ -326,7 +404,6 @@ export function createAgentMiddleware(
           return;
         }
 
-        // Codex exec --json events
         if (obj.type === 'item.completed' && obj.item) {
           const it = obj.item;
           if (it.type === 'agent_message' && typeof it.text === 'string') {
@@ -340,7 +417,6 @@ export function createAgentMiddleware(
           return;
         }
 
-        // Final result envelope
         if (obj.type === 'result' && typeof obj.result === 'string' && obj.result && !emittedDelta) {
           writeSse(res, 'text', { text: obj.result });
         }
@@ -369,14 +445,21 @@ export function createAgentMiddleware(
           stdoutBuf = stdoutBuf.slice(nl + 1);
           processLine(line);
         }
+        if (stdoutBuf.length > MAX_STDOUT_BUF_BYTES) {
+          emittedDelta = true;
+          writeSse(res, 'text', { delta: stdoutBuf });
+          stdoutBuf = '';
+        }
       });
 
       proc.stderr?.on('data', (chunk: Buffer) => {
         const s = chunk.toString('utf-8');
         stderrTail = (stderrTail + s).slice(-2000);
-        for (const l of s.split('\n')) {
-          const t = l.trim();
-          if (t) writeSse(res, 'log', { line: t.slice(0, 220) });
+        const now = Date.now();
+        if (now - lastLogTs >= 250) {
+          lastLogTs = now;
+          const first = s.split('\n').map((l) => l.trim()).find(Boolean);
+          if (first) writeSse(res, 'log', { line: first.slice(0, 220) });
         }
       });
 
@@ -387,9 +470,18 @@ export function createAgentMiddleware(
       }, 15_000);
       keepalive.unref?.();
 
+      const runTimer = setTimeout(() => {
+        killActiveById(runId);
+        finish(false, 124, `Agent run timed out after ${Math.round(MAX_RUN_MS / 60000)} minutes.`);
+      }, MAX_RUN_MS);
+      runTimer.unref?.();
+
       const finish = (ok: boolean, code: number | null, errMsg?: string) => {
+        if (finished) return;
+        finished = true;
         clearInterval(keepalive);
-        if (activeRun?.id === runId) activeRun = null;
+        clearTimeout(runTimer);
+        releaseSlot();
         if (stdoutBuf.trim()) processLine(stdoutBuf);
         stdoutBuf = '';
         if (errMsg) writeSse(res, 'error', { message: errMsg });
@@ -410,8 +502,9 @@ export function createAgentMiddleware(
       });
 
       req.on('close', () => {
-        if (activeRun?.id === runId && !res.writableEnded) {
-          killActive();
+        if (!finished && activeRun?.id === runId) {
+          killActiveById(runId);
+          finish(false, 130);
         }
       });
       return;

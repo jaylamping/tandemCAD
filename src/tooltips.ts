@@ -1,17 +1,21 @@
 // Zero-lag Studio Tooltip engine: replaces sluggish OS native title="" tooltips
-// with instant-glide frosted hints, automatic keyboard shortcut badges, and edge-safe auto-flip.
+// with instant-glide frosted hints, accessible aria-label preservation, keyboard focus support,
+// and edge-safe auto-flip.
 
 let tipEl: HTMLDivElement | null = null;
 let currentTarget: HTMLElement | null = null;
 let showTimer: ReturnType<typeof setTimeout> | null = null;
 let lastHideAt = 0;
+let initialized = false;
 
-const FIRST_DELAY_MS = 85;
-const WARM_WINDOW_MS = 350;
+const FIRST_DELAY_MS = 260;
+const WARM_WINDOW_MS = 380;
+const TIP_ID = 'studio-tooltip';
 
 function ensureEl(): HTMLDivElement {
   if (tipEl) return tipEl;
   tipEl = document.createElement('div');
+  tipEl.id = TIP_ID;
   tipEl.className = 'studio-tip';
   tipEl.setAttribute('role', 'tooltip');
   document.body.appendChild(tipEl);
@@ -19,11 +23,10 @@ function ensureEl(): HTMLDivElement {
 }
 
 function escapeHtml(s: string): string {
-  return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+  return s.replace(/[&<>'"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[c]!);
 }
 
 function renderTipContent(raw: string): string {
-  // Parse trailing "(K)" or "(J or ↑)" shortcut hints into crisp <kbd> badges
   const m = raw.match(/^(.*?)\s*\(([^()]{1,14})\)$/);
   if (m) {
     const label = m[1].trim();
@@ -47,7 +50,6 @@ function positionTip(target: HTMLElement, el: HTMLDivElement) {
   const vh = window.innerHeight;
   const gap = 8;
 
-  // Prefer above for bottom HUD controls (avoids OS dock), below for topbar controls
   const preferAbove = r.top > vh * 0.55 || r.bottom + gap + th > vh - 10;
   let top = preferAbove ? r.top - th - gap : r.bottom + gap;
   if (top < 8) top = r.bottom + gap;
@@ -61,19 +63,23 @@ function positionTip(target: HTMLElement, el: HTMLDivElement) {
   el.dataset.side = top < r.top ? 'top' : 'bottom';
 }
 
-function showNow(target: HTMLElement) {
+function showNow(target: HTMLElement, warm: boolean) {
   const raw = target.dataset.tip || '';
   if (!raw) return;
   const el = ensureEl();
   el.innerHTML = renderTipContent(raw);
-  el.classList.remove('open');
-  el.style.visibility = 'hidden';
   el.style.display = 'inline-flex';
-  positionTip(target, el);
-  el.style.visibility = '';
-  // Force one layout flush only when appearing cold; warm switches stay crisp
-  void el.offsetWidth;
-  el.classList.add('open');
+  if (!warm || !el.classList.contains('open')) {
+    el.style.visibility = 'hidden';
+    positionTip(target, el);
+    el.style.visibility = '';
+    void el.offsetWidth;
+    el.classList.add('open');
+  } else {
+    // Update in place on warm glide — zero re-fade flash!
+    positionTip(target, el);
+  }
+  target.setAttribute('aria-describedby', TIP_ID);
 }
 
 function hide(markWarm = true) {
@@ -81,7 +87,12 @@ function hide(markWarm = true) {
     clearTimeout(showTimer);
     showTimer = null;
   }
-  currentTarget = null;
+  if (currentTarget) {
+    if (currentTarget.getAttribute('aria-describedby') === TIP_ID) {
+      currentTarget.removeAttribute('aria-describedby');
+    }
+    currentTarget = null;
+  }
   if (tipEl && tipEl.classList.contains('open')) {
     tipEl.classList.remove('open');
     if (markWarm) lastHideAt = performance.now();
@@ -94,6 +105,10 @@ function resolveTipTarget(start: EventTarget | null): HTMLElement | null {
   if (!el) return null;
   const native = el.getAttribute('title');
   if (native) {
+    // Preserve accessible name for icon-only controls before removing native title
+    if (!el.getAttribute('aria-label') && !el.textContent?.trim()) {
+      el.setAttribute('aria-label', native);
+    }
     el.dataset.tip = native;
     el.removeAttribute('title');
   }
@@ -101,6 +116,9 @@ function resolveTipTarget(start: EventTarget | null): HTMLElement | null {
 }
 
 export function initStudioTooltips() {
+  if (initialized) return;
+  initialized = true;
+
   document.addEventListener('pointerover', (e) => {
     if (e.pointerType === 'touch') return;
     const t = resolveTipTarget(e.target);
@@ -114,13 +132,16 @@ export function initStudioTooltips() {
       clearTimeout(showTimer);
       showTimer = null;
     }
+    if (currentTarget?.getAttribute('aria-describedby') === TIP_ID) {
+      currentTarget.removeAttribute('aria-describedby');
+    }
     currentTarget = t;
     if (warm) {
-      showNow(t);
+      showNow(t, true);
     } else {
       showTimer = setTimeout(() => {
         showTimer = null;
-        if (currentTarget === t && t.isConnected) showNow(t);
+        if (currentTarget === t && t.isConnected) showNow(t, false);
       }, FIRST_DELAY_MS);
     }
   });
@@ -132,7 +153,24 @@ export function initStudioTooltips() {
     if (!next) hide(true);
   });
 
+  // Keyboard focus accessibility
+  document.addEventListener('focusin', (e) => {
+    const t = resolveTipTarget(e.target);
+    if (!t || !t.matches(':focus-visible')) return;
+    currentTarget = t;
+    showNow(t, false);
+  });
+  document.addEventListener('focusout', () => hide(false));
+
   document.addEventListener('pointerdown', () => hide(false), true);
-  document.addEventListener('scroll', () => hide(false), true);
+  document.addEventListener(
+    'scroll',
+    (e) => {
+      // Ignore streaming autoscroll inside the agent chat feed
+      if (e.target instanceof Element && e.target.id === 'agent-feed') return;
+      hide(false);
+    },
+    true,
+  );
   window.addEventListener('blur', () => hide(false));
 }

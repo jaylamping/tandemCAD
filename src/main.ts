@@ -21,7 +21,33 @@ import {
 const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector(s) as T;
 const $$ = <T extends HTMLElement = HTMLElement>(s: string) => Array.from(document.querySelectorAll<T>(s));
 const esc = (s: string) =>
-  s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+  s.replace(/[&<>'"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[c]!);
+
+const sanitizeMdFence = (s: string) => s.replace(/```/g, '`\u200b``');
+
+/** Clipboard copy that works in Safari (no pre-copy await) AND plain-HTTP LAN via hidden textarea fallback. */
+async function copyText(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch { /* fall through to textarea copy */ }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 const viewer = new Viewer($('#view'));
 const checks = new PrintChecks(viewer);
@@ -104,23 +130,23 @@ type SnapGeom = {
   bodies: number;
 };
 type LiveSnapshot = { sha: string; buf: ArrayBuffer; label: string; ts: number; geom?: SnapGeom };
+const MAX_REV_COUNT = 10;
+const MAX_REV_BYTES = 150 * 1024 * 1024;
 let revHistory: LiveSnapshot[] = [];
 let revActiveIdx = -1;
+let revCounter = 0;
+let liveDiskSha: string | null = null;
 
 function captureCurrentGeom(): SnapGeom {
   const st = viewer.stats();
-  const cadBox = new THREE.Box3();
-  for (const m of viewer.meshes) {
-    if (!m.visible || m.userData.kind === 'modifier') continue;
-    m.geometry.computeBoundingBox();
-    if (m.geometry.boundingBox) cadBox.union(m.geometry.boundingBox);
-  }
-  const min: [number, number, number] = cadBox.isEmpty() ? [0, 0, 0] : [cadBox.min.x, cadBox.min.y, cadBox.min.z];
-  const max: [number, number, number] = cadBox.isEmpty() ? [0, 0, 0] : [cadBox.max.x, cadBox.max.y, cadBox.max.z];
+  const cb = viewer.cadBounds();
+  const min: [number, number, number] = cb ? cb.min : [0, 0, 0];
+  const max: [number, number, number] = cb ? cb.max : [0, 0, 0];
   return { size: st.size, min, max, volumeCm3: st.volumeCm3, petgGrams: st.petgGrams, tris: st.tris, bodies: st.bodies };
 }
 
 let loadSeq = 0;
+let requestedPath: string | null = null;
 let activeAbort: AbortController | null = null;
 
 let draft: Hit | null = null;
@@ -349,6 +375,7 @@ function renderModelList() {
   const totalNonLfs = entries.length - lfsHiddenCount;
 
   $('#models-count').textContent = String(hideLfs ? totalNonLfs : entries.length);
+  $('#hide-lfs-wrap').hidden = lfsHiddenCount === 0;
   $('#lfs-count').textContent = lfsHiddenCount > 0 ? `(${lfsHiddenCount})` : '';
   $('#models-summary').textContent =
     entries.length === 0
@@ -377,7 +404,9 @@ function renderModelList() {
   const showHeaders = groups.size > 1;
   for (const [region, items] of groups) {
     const grp = document.createElement('div');
-    grp.className = `model-group${collapsedGroups.has(region) ? ' collapsed' : ''}`;
+    // Never strand a sole matching search group collapsed behind a hidden header!
+    const isCollapsed = showHeaders && !searchQuery.trim() && collapsedGroups.has(region);
+    grp.className = `model-group${isCollapsed ? ' collapsed' : ''}`;
 
     if (showHeaders) {
       const head = document.createElement('button');
@@ -401,7 +430,7 @@ function renderModelList() {
       const row = document.createElement('div');
       row.className = `model-row${isActive ? ' active' : ''}${e.isAllLfs ? ' lfs' : ''}`;
       row.dataset.stem = e.stem;
-      row.title = e.all.map((r) => r.path).join('\n');
+      row.tabIndex = 0;
 
       const openN = entryOpenCount(e);
       const pref = preferredVariant(e);
@@ -409,10 +438,12 @@ function renderModelList() {
 
       const fmtsHtml = e.all
         .map((r) => {
-          const fmtLabel = r.ext === 'stp' ? 'STEP' : r.ext.toUpperCase();
-          if (r.isLfsPointer) return `<span class="fmt-tag lfs-tag" title="Unpulled Git LFS pointer">LFS</span>`;
+          const fmtLabel = esc(r.ext === 'stp' ? 'STEP' : r.ext.toUpperCase());
+          if (r.isLfsPointer) return `<span class="fmt-tag lfs-tag" data-tip="Unpulled Git LFS pointer">LFS</span>`;
           const on = isActive && current!.path === r.path;
-          return `<button type="button" class="fmt-tag${on ? ' on' : ''}" data-path="${esc(r.path)}" title="Open ${fmtLabel} (${fmtBytes(r.size)})">${fmtLabel}</button>`;
+          const szStr = fmtBytes(r.size);
+          const tip = szStr ? `Open ${fmtLabel} (${szStr})` : `Open ${fmtLabel}`;
+          return `<button type="button" class="fmt-tag${on ? ' on' : ''}" data-path="${esc(r.path)}" data-tip="${tip}">${fmtLabel}</button>`;
         })
         .join('');
 
@@ -425,6 +456,21 @@ function renderModelList() {
           <span class="mr-size">${fmtBytes((isActive ? e.all.find((r) => r.path === current!.path) : pref)?.size || 0)}</span>
         </div>`;
 
+      const activateRow = () => {
+        if (isActive && activeExt) {
+          viewer.fit();
+          closeMobileDrawers();
+          return;
+        }
+        openUrl(pref, e);
+        closeMobileDrawers();
+      };
+      row.onkeydown = (ke) => {
+        if (ke.key === 'Enter' || ke.key === ' ') {
+          ke.preventDefault();
+          activateRow();
+        }
+      };
       row.onclick = (ev) => {
         const fmtBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>('button[data-path]');
         if (fmtBtn) {
@@ -433,14 +479,7 @@ function renderModelList() {
           if (target) openUrl(target, e);
           return;
         }
-        // If already viewing a variant of this part, re-fit smoothly; otherwise open preferred format (STL first for instant load!)
-        if (isActive && activeExt) {
-          viewer.fit();
-          closeMobileDrawers();
-          return;
-        }
-        openUrl(pref, e);
-        closeMobileDrawers();
+        activateRow();
       };
       wrap.appendChild(row);
     }
@@ -594,12 +633,13 @@ async function openBuffer(
   if (seq !== loadSeq) return;
 
   const sameFileChanged = current?.path === path && current.sha !== sha && !!viewer.model;
-  // Same file re-exported: automatically snapshot previous geometry as baseline for Revision Diff
-  if (sameFileChanged) {
+  // Same file re-exported (NOT manual history scrub): snapshot previous geometry as Revision Diff baseline
+  if (sameFileChanged && opts?.fromHistoryIdx == null) {
     const exEl = $<HTMLInputElement>('#explode');
     viewer.setExplode(0);
     try {
-      checks.captureBaseline(`v${Math.max(1, revHistory.length)} (${current!.sha.slice(0, 7)})`, true);
+      const prevLabel = revHistory[revActiveIdx]?.label ?? `v${Math.max(1, revCounter)}`;
+      checks.captureBaseline(`${prevLabel} (${current!.sha.slice(0, 7)})`, true);
     } catch {
       /* ignore */
     }
@@ -608,7 +648,11 @@ async function openBuffer(
 
   const wasDiffActive = activeCheck === 'distance';
   checks.clear();
-  viewer.setModel(root, upAxis, { preserveCamera: preserveCamera && current?.path === path });
+  const preservedSec = viewer.setModel(root, upAxis, { preserveCamera: preserveCamera && current?.path === path });
+  if (preserveCamera && preservedSec) {
+    $('#sec-val').textContent = `${preservedSec.at.toFixed(1)} / ${preservedSec.span.toFixed(1)} mm`;
+  }
+  $('#btn-explode').toggleAttribute('disabled', !viewer.hasExplodable());
 
   // Smart default finish unless user explicitly picked one
   if (!userChoseFinish) {
@@ -623,25 +667,36 @@ async function openBuffer(
     setActiveCheck('', false);
   }
 
-  // Manage live revision timeline + before/after geometric telemetry for this file
+  // Manage live revision timeline + byte budget + monotonic version numbering
   const geomNow = captureCurrentGeom();
+  const isNewFile = current?.path !== path;
   if (opts?.fromHistoryIdx != null) {
     revActiveIdx = opts.fromHistoryIdx;
-  } else if (current?.path !== path) {
+  } else if (isNewFile) {
+    revCounter = 1;
+    liveDiskSha = sha;
     revHistory = [{ sha, buf, label: 'v1', ts: Date.now(), geom: geomNow }];
     revActiveIdx = 0;
   } else if (sameFileChanged) {
+    liveDiskSha = sha;
     const existingIdx = revHistory.findIndex((s) => s.sha === sha);
     if (existingIdx >= 0) {
       revActiveIdx = existingIdx;
     } else {
-      revHistory.push({ sha, buf, label: `v${revHistory.length + 1}`, ts: Date.now(), geom: geomNow });
-      if (revHistory.length > 10) revHistory.shift();
+      revCounter += 1;
+      revHistory.push({ sha, buf, label: `v${revCounter}`, ts: Date.now(), geom: geomNow });
+      // Enforce count + byte budget while keeping at least the 2 most recent revisions
+      let totalBytes = revHistory.reduce((s, r) => s + r.buf.byteLength, 0);
+      while (revHistory.length > 2 && (revHistory.length > MAX_REV_COUNT || totalBytes > MAX_REV_BYTES)) {
+        const dropped = revHistory.shift()!;
+        totalBytes -= dropped.buf.byteLength;
+      }
       revActiveIdx = revHistory.length - 1;
     }
   }
 
   const slash = path.lastIndexOf('/');
+  if (isNewFile) workspaceCtx = null;
   current = {
     path,
     title,
@@ -653,6 +708,7 @@ async function openBuffer(
     doc,
     store: targetStore,
   };
+  if (requestedPath === path) requestedPath = null;
 
   // Sync open comment count back into workspace catalog
   const openN = doc.comments.filter((c) => !isClosed(c)).length;
@@ -673,6 +729,11 @@ async function openBuffer(
     if (activeDock === 'section' || activeDock === 'explode') setDock(null);
     syncDockButtons();
     hideComposer();
+  } else if (draft) {
+    // Geometry was hot-replaced: drop stale mesh reference while keeping any text the user already typed!
+    draft = null;
+    $('#c-target').innerHTML = `<span>Model updated — click surface to re-anchor draft</span>`;
+    toast('Model updated — tap a spot on the new surface to re-anchor your draft', 'info', undefined, 4500);
   }
 
   updateHeaderPart();
@@ -682,9 +743,9 @@ async function openBuffer(
   renderComments();
   renderRegionPills();
   renderModelList();
-  void fetchWorkspaceContext();
+  void fetchWorkspaceContext(path);
   updateAgentContextSummary();
-  hideLoading();
+  if (seq === loadSeq) hideLoading();
 
   if (isLiveUpdate && sameFileChanged) {
     document.body.classList.remove('stage-flash');
@@ -718,7 +779,10 @@ async function openBuffer(
 
 async function openUrl(item: RawModel, entry?: ModelEntry, opts?: { preserveCamera?: boolean; isLiveUpdate?: boolean }) {
   const isLiveUpdate = !!opts?.isLiveUpdate;
+  // Never let a background live-watch event abort an active user navigation to another file!
+  if (isLiveUpdate && requestedPath && requestedPath !== item.path) return;
   const seq = ++loadSeq;
+  if (!isLiveUpdate) requestedPath = item.path;
   activeAbort?.abort();
   const abort = new AbortController();
   activeAbort = abort;
@@ -736,37 +800,42 @@ async function openUrl(item: RawModel, entry?: ModelEntry, opts?: { preserveCame
     });
   } catch (err) {
     if ((err as Error)?.name === 'AbortError' || seq !== loadSeq) return;
-    hideLoading();
+    if (seq === loadSeq) hideLoading();
     if (!isLiveUpdate) toast(`Network error fetching ${display}`, 'err');
     return;
   }
   if (seq !== loadSeq) return;
 
   if (res.status === 401) {
-    hideLoading();
+    if (seq === loadSeq) hideLoading();
     toast('Workspace requires token — reopen with #token=<TANDEMCAD_API_TOKEN>', 'err', undefined, 8000);
     return;
   }
   if (!res.ok) {
-    hideLoading();
+    if (seq === loadSeq) hideLoading();
     if (!isLiveUpdate) toast(`Could not load ${display} (HTTP ${res.status})`, 'err');
     return;
   }
 
   const serverSha = res.headers.get('x-content-sha256') || undefined;
+  // Fast early-out on live reload BEFORE reading/re-converting a huge STEP if server SHA is identical!
+  if (isLiveUpdate && serverSha && current?.path === item.path && current.sha === serverSha) {
+    if (seq === loadSeq) hideLoading();
+    return;
+  }
   let buf: ArrayBuffer;
   try {
     buf = await res.arrayBuffer();
   } catch (err) {
     if ((err as Error)?.name === 'AbortError' || seq !== loadSeq) return;
-    hideLoading();
+    if (seq === loadSeq) hideLoading();
     if (!isLiveUpdate) toast(`Failed reading ${display}`, 'err');
     return;
   }
   if (seq !== loadSeq) return;
 
   if (new TextDecoder().decode(buf.slice(0, 40)).startsWith('version https://git-lfs')) {
-    hideLoading();
+    if (seq === loadSeq) hideLoading();
     const sibling = entry?.all.find((r) => !r.isLfsPointer);
     toast(
       `${item.path} is an unpulled Git LFS pointer — run git lfs pull`,
@@ -777,7 +846,9 @@ async function openUrl(item: RawModel, entry?: ModelEntry, opts?: { preserveCame
     return;
   }
 
-  const existingC = current?.path === item.path ? new URLSearchParams(location.hash.slice(1)).get('c') : null;
+  const hashParams = new URLSearchParams(location.hash.slice(1));
+  const hashFile = hashParams.get('file');
+  const existingC = (current?.path === item.path || hashFile === item.path) ? hashParams.get('c') : null;
   setHash(existingC ? { file: item.path, c: existingC } : { file: item.path });
   const targetStore = item.isWorkspace && workspaceStore ? workspaceStore : localStore;
   await openBuffer(buf, item.path, item.title, serverSha, targetStore, entry, seq, abort.signal, opts);
@@ -886,11 +957,16 @@ async function initLibrary() {
 
 // ---------- desktop (Tauri) bridge ----------
 let reviewWatched: string | null = null;
-async function openNative(path: string) {
+async function openNative(path: string, opts?: { preserveCamera?: boolean; isLiveUpdate?: boolean }) {
+  const seq = ++loadSeq;
+  if (!opts?.isLiveUpdate) requestedPath = path;
   const buf = await desktop.readFile(path);
-  await openBuffer(buf, path, desktop.fileName(path), undefined, desktopStore ?? localStore);
-  await desktop.watch(path);
-  reviewWatched = null;
+  if (seq !== loadSeq) return;
+  await openBuffer(buf, path, desktop.fileName(path), undefined, desktopStore ?? localStore, undefined, seq, undefined, opts);
+  if (seq === loadSeq && current?.path === path) {
+    await desktop.watch(path);
+    reviewWatched = null;
+  }
 }
 
 if (desktop.isDesktop) {
@@ -907,8 +983,7 @@ if (desktop.isDesktop) {
   desktop.onDropPaths((p) => openNative(p));
   desktop.onFileChanged(async (p) => {
     if (current?.path !== p) return;
-    await openBuffer(await desktop.readFile(p), p, desktop.fileName(p), undefined, desktopStore ?? localStore);
-    toast(`Reloaded ${desktop.fileName(p)} from disk`, 'ok');
+    await openNative(p, { preserveCamera: true, isLiveUpdate: true });
   });
   desktop.onReviewChanged(async (p) => {
     const cur = current;
@@ -925,14 +1000,19 @@ if (desktop.isDesktop) {
   });
 }
 
-// Local file open + drag & drop
+// Local file open + drag & drop (allocate loadSeq BEFORE reading file!)
 $<HTMLInputElement>('#file').onchange = async (e) => {
   const input = e.target as HTMLInputElement;
   const f = input.files?.[0];
   if (!f) return;
   input.value = '';
-  await openBuffer(await f.arrayBuffer(), f.name, f.name, undefined, desktopStore ?? localStore);
+  const seq = ++loadSeq;
+  requestedPath = f.name;
+  const buf = await f.arrayBuffer();
+  if (seq !== loadSeq) return;
+  await openBuffer(buf, f.name, f.name, undefined, desktopStore ?? localStore, undefined, seq);
 };
+$('#drawer-open-file').onclick = () => $('#file').click();
 document.addEventListener('dragover', (e) => {
   e.preventDefault();
   document.body.classList.add('dragging');
@@ -944,7 +1024,12 @@ document.addEventListener('drop', async (e) => {
   e.preventDefault();
   document.body.classList.remove('dragging');
   const f = e.dataTransfer?.files[0];
-  if (f) await openBuffer(await f.arrayBuffer(), f.name, f.name, undefined, desktopStore ?? localStore);
+  if (!f) return;
+  const seq = ++loadSeq;
+  requestedPath = f.name;
+  const buf = await f.arrayBuffer();
+  if (seq !== loadSeq) return;
+  await openBuffer(buf, f.name, f.name, undefined, desktopStore ?? localStore, undefined, seq);
 });
 
 // ---------- sidebar search & filters ----------
@@ -991,52 +1076,63 @@ for (const b of $$<HTMLButtonElement>('#right-tabs button')) {
   b.onclick = () => setRightTab(b.dataset.rtab as 'comments' | 'checks' | 'agent');
 }
 
-const isMobile = () => window.innerWidth <= 920;
-function syncBackdrop() {
-  $('#backdrop').hidden = !(isMobile() && (document.body.classList.contains('show-left') || document.body.classList.contains('show-right')));
+const isMobile = () => window.innerWidth <= 1180;
+function syncPanelsA11y() {
+  const mob = isMobile();
+  const leftEl = $('#left') as HTMLElement & { inert: boolean };
+  const rightEl = $('#right') as HTMLElement & { inert: boolean };
+  const leftOpen = mob ? document.body.classList.contains('show-left') : !document.body.classList.contains('collapse-left');
+  const rightOpen = mob ? document.body.classList.contains('show-right') : !document.body.classList.contains('collapse-right');
+  leftEl.inert = !leftOpen;
+  rightEl.inert = !rightOpen;
+  $('#toggle-left').setAttribute('aria-expanded', String(leftOpen));
+  $('#toggle-right').setAttribute('aria-expanded', String(rightOpen));
+  $('#toggle-right').classList.toggle('on', rightOpen);
+  $('#backdrop').hidden = !(mob && (leftOpen || rightOpen));
 }
 function closeMobileDrawers() {
   document.body.classList.remove('show-left', 'show-right');
-  syncBackdrop();
+  syncPanelsA11y();
 }
 function openLeftPanel() {
   if (isMobile()) {
     document.body.classList.add('show-left');
     document.body.classList.remove('show-right');
-    syncBackdrop();
   } else {
     document.body.classList.remove('collapse-left');
   }
+  syncPanelsA11y();
 }
 function openRightPanel() {
   if (isMobile()) {
     document.body.classList.add('show-right');
     document.body.classList.remove('show-left');
-    syncBackdrop();
   } else {
     document.body.classList.remove('collapse-right');
   }
+  syncPanelsA11y();
 }
 $('#toggle-left').onclick = () => {
   if (isMobile()) {
     document.body.classList.toggle('show-left');
     document.body.classList.remove('show-right');
-    syncBackdrop();
   } else {
     document.body.classList.toggle('collapse-left');
   }
+  syncPanelsA11y();
 };
 $('#toggle-right').onclick = () => {
   if (isMobile()) {
     document.body.classList.toggle('show-right');
     document.body.classList.remove('show-left');
-    syncBackdrop();
   } else {
     document.body.classList.toggle('collapse-right');
   }
+  syncPanelsA11y();
 };
 $('#backdrop').onclick = closeMobileDrawers;
-window.addEventListener('resize', syncBackdrop);
+window.addEventListener('resize', syncPanelsA11y);
+syncPanelsA11y();
 
 // ---------- bodies tree ----------
 const EYE_OPEN = `<svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 9s2.7-4.5 7-4.5S16 9 16 9s-2.7 4.5-7 4.5S2 9 2 9Z"/><circle cx="9" cy="9" r="2"/></svg>`;
@@ -1066,7 +1162,7 @@ function buildTree() {
     li.dataset.part = m.userData.part;
     const col = '#' + (m.userData.baseColor as number).toString(16).padStart(6, '0');
     const n = current.doc.comments.filter((c) => c.part === m.userData.part && !isClosed(c)).length;
-    li.innerHTML = `<button type="button" class="eye-btn" title="Toggle visibility">${m.visible ? EYE_OPEN : EYE_OFF}</button>
+    li.innerHTML = `<button type="button" class="eye-btn" aria-label="Toggle visibility for ${esc(m.name)}" title="Toggle visibility">${m.visible ? EYE_OPEN : EYE_OFF}</button>
       <span class="body-sw" style="background:${col}"></span>
       <span class="body-nm" title="${esc(m.userData.part)}">${esc(m.name)}</span>
       ${m.userData.kind === 'modifier' ? '<span class="mod-pill">MOD</span>' : ''}
@@ -1129,16 +1225,16 @@ $('#bodies-show-all').onclick = () => {
   syncTreeChecks();
 };
 
-// ---------- studio finishes & display toggles ----------
+// ---------- studio finishes, display toggles & View popover ----------
 function setFinish(f: Finish, userTriggered = true) {
   if (userTriggered) userChoseFinish = true;
   viewer.setFinish(f);
-  for (const b of $$<HTMLButtonElement>('#finish-bar button')) {
+  for (const b of $$<HTMLButtonElement>('#finish-bar button, #vp-finishes button')) {
     b.classList.toggle('on', b.dataset.finish === f);
   }
   buildTree();
 }
-for (const b of $$<HTMLButtonElement>('#finish-bar button')) {
+for (const b of $$<HTMLButtonElement>('#finish-bar button, #vp-finishes button')) {
   b.onclick = () => setFinish(b.dataset.finish as Finish, true);
 }
 
@@ -1147,34 +1243,46 @@ let wireOn = false;
 let gridOn = true;
 let lightStage = false;
 
+function syncDisplayButtons() {
+  $('#btn-edges').classList.toggle('on', edgesOn);
+  $('#btn-edges').setAttribute('aria-pressed', String(edgesOn));
+  $('#btn-wire').classList.toggle('on', wireOn);
+  $('#btn-wire').setAttribute('aria-pressed', String(wireOn));
+  $('#btn-grid').classList.toggle('on', gridOn);
+  $('#btn-grid').setAttribute('aria-pressed', String(gridOn));
+  $('#btn-stage-theme').classList.toggle('on', lightStage);
+  $('#btn-stage-theme').setAttribute('aria-pressed', String(lightStage));
+  for (const b of $$<HTMLButtonElement>('#view-popover [data-vact]')) {
+    const a = b.dataset.vact;
+    if (a === 'edges') b.classList.toggle('on', edgesOn);
+    else if (a === 'wire') b.classList.toggle('on', wireOn);
+    else if (a === 'grid') b.classList.toggle('on', gridOn);
+    else if (a === 'stage') b.classList.toggle('on', lightStage);
+  }
+}
+
 function toggleEdges() {
   edgesOn = !edgesOn;
   viewer.setEdgesVisible(edgesOn);
-  $('#btn-edges').classList.toggle('on', edgesOn);
+  syncDisplayButtons();
 }
 function toggleWire() {
   wireOn = !wireOn;
   viewer.setWireframe(wireOn);
-  $('#btn-wire').classList.toggle('on', wireOn);
+  syncDisplayButtons();
 }
 function toggleGrid() {
   gridOn = !gridOn;
   viewer.setGridVisible(gridOn);
-  $('#btn-grid').classList.toggle('on', gridOn);
+  syncDisplayButtons();
 }
 function toggleStageTheme() {
   lightStage = !lightStage;
   document.body.classList.toggle('stage-light', lightStage);
   viewer.setStageTheme(lightStage ? 'light' : 'dark');
-  $('#btn-stage-theme').classList.toggle('on', lightStage);
+  syncDisplayButtons();
 }
-$('#btn-edges').classList.toggle('on', edgesOn);
-$('#btn-edges').onclick = toggleEdges;
-$('#btn-wire').onclick = toggleWire;
-$('#btn-grid').onclick = toggleGrid;
-$('#btn-stage-theme').onclick = toggleStageTheme;
-
-$('#btn-shot').onclick = () => {
+function takeScreenshot() {
   const url = viewer.screenshot();
   const a = document.createElement('a');
   const stem = (current?.title || 'tandemcad').replace(/\.[^.]+$/, '');
@@ -1182,7 +1290,42 @@ $('#btn-shot').onclick = () => {
   a.download = `${stem}-studio.png`;
   a.click();
   toast(`Saved ${a.download}`, 'ok', undefined, 2500);
+}
+syncDisplayButtons();
+$('#btn-edges').onclick = toggleEdges;
+$('#btn-wire').onclick = toggleWire;
+$('#btn-grid').onclick = toggleGrid;
+$('#btn-stage-theme').onclick = toggleStageTheme;
+$('#btn-shot').onclick = takeScreenshot;
+
+// View popover (provides full finish & display controls at <=1340px and all mobile/Duo states)
+const viewMenuBtn = $('#btn-view-menu');
+const viewPopover = $('#view-popover');
+function setViewMenu(open: boolean) {
+  viewPopover.hidden = !open;
+  viewMenuBtn.classList.toggle('on', open);
+  viewMenuBtn.setAttribute('aria-expanded', String(open));
+}
+viewMenuBtn.onclick = (e) => {
+  e.stopPropagation();
+  setViewMenu(Boolean(viewPopover.hidden));
 };
+for (const b of $$<HTMLButtonElement>('#view-popover [data-vact]')) {
+  b.onclick = () => {
+    const a = b.dataset.vact;
+    if (a === 'edges') toggleEdges();
+    else if (a === 'wire') toggleWire();
+    else if (a === 'grid') toggleGrid();
+    else if (a === 'stage') toggleStageTheme();
+    else if (a === 'shot') { takeScreenshot(); setViewMenu(false); }
+    else if (a === 'keys') { setViewMenu(false); shortcutsModal.hidden = false; }
+  };
+}
+document.addEventListener('pointerdown', (e) => {
+  if (!viewPopover.hidden && !(e.target instanceof Element && e.target.closest('.view-menu-wrap'))) {
+    setViewMenu(false);
+  }
+});
 
 // ---------- modes & contextual floating tool dock ----------
 function setDock(dock: 'section' | 'explode' | 'measure' | null) {
@@ -1209,7 +1352,11 @@ function setMode(mode: Mode) {
   viewer.mode = mode;
   document.body.classList.toggle('mode-pin', mode === 'pin');
   document.body.classList.toggle('mode-measure', mode === 'measure');
-  for (const b of $$<HTMLButtonElement>('#modes button')) b.classList.toggle('on', b.dataset.mode === mode);
+  for (const b of $$<HTMLButtonElement>('#modes button')) {
+    const on = b.dataset.mode === mode;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+  }
 
   const hint = $('#mode-hint');
   if (mode === 'pin') {
@@ -1367,33 +1514,63 @@ authorInput.onkeydown = (e) => {
   }
 };
 
-// ---------- spatial card bloom + 60fps SVG Bezier callout tether ----------
+// ---------- unclipped spatial card bloom ghost + cached 60fps SVG Bezier callout tether ----------
 const tetherSvg = $('#tether-layer');
 const tetherGlow = $('#tether-glow');
 const tetherLine = $('#tether-line');
 const tetherSrc = $('#tether-src');
 const tetherDst = $('#tether-dst');
+let lastTetherKey = '';
 
 function bloomCardFromPin(card: HTMLElement, pinId: string) {
   if (isMobile()) return;
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   const p = viewer.pinScreen(pinId);
   if (!p || !p.visible) return;
   const r = card.getBoundingClientRect();
   if (!r.width || !r.height) return;
+
+  // Render a top-layer fixed ghost that blooms across the viewport unclipped by sidebar overflow!
+  const ghost = document.createElement('div');
+  ghost.className = 'bloom-ghost';
+  ghost.style.left = `${r.left}px`;
+  ghost.style.top = `${r.top}px`;
+  ghost.style.width = `${r.width}px`;
+  ghost.style.height = `${r.height}px`;
+  document.body.appendChild(ghost);
+
   const dx = p.x - r.left;
   const dy = p.y - (r.top + Math.min(26, r.height * 0.35));
-  card.animate(
+  const prevVis = card.style.opacity;
+  card.style.opacity = '0';
+
+  const anim = ghost.animate(
     [
-      { transformOrigin: '0% 24px', transform: `translate(${dx}px, ${dy}px) scale(0.12)`, opacity: 0.12 },
+      { transformOrigin: '0% 24px', transform: `translate(${dx}px, ${dy}px) scale(0.08)`, opacity: 0.25 },
       { transformOrigin: '0% 24px', transform: 'translate(0px, 0px) scale(1)', opacity: 1 },
     ],
-    { duration: 330, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
+    { duration: 290, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
   );
+  anim.onfinish = () => {
+    ghost.remove();
+    card.style.opacity = prevVis;
+  };
+  anim.oncancel = () => {
+    ghost.remove();
+    card.style.opacity = prevVis;
+  };
+}
+
+function hideTether() {
+  if (lastTetherKey !== '') {
+    lastTetherKey = '';
+    tetherSvg.classList.remove('visible');
+  }
 }
 
 function updateTether() {
   if (isMobile() || document.body.classList.contains('collapse-right') || activeRightTab !== 'comments') {
-    tetherSvg.classList.remove('visible');
+    hideTether();
     return;
   }
   let pinId: string | null = null;
@@ -1406,37 +1583,41 @@ function updateTether() {
     card = document.querySelector<HTMLElement>('#comments li.c-card.active');
   }
   if (!pinId || !card) {
-    tetherSvg.classList.remove('visible');
+    hideTether();
     return;
   }
   const p = viewer.pinScreen(pinId);
   if (!p || !p.visible) {
-    tetherSvg.classList.remove('visible');
+    hideTether();
     return;
   }
   const stageR = $('#stage').getBoundingClientRect();
   if (p.x < stageR.left || p.x > stageR.right || p.y < stageR.top || p.y > stageR.bottom) {
-    tetherSvg.classList.remove('visible');
+    hideTether();
     return;
   }
   const rightR = $('#right').getBoundingClientRect();
   const cardR = card.getBoundingClientRect();
   if (cardR.bottom < rightR.top + 48 || cardR.top > rightR.bottom - 12) {
-    tetherSvg.classList.remove('visible');
+    hideTether();
     return;
   }
-  const sx = p.x;
-  const sy = p.y;
-  const tx = cardR.left;
-  const ty = Math.max(rightR.top + 56, Math.min(rightR.bottom - 20, cardR.top + 24));
+  const sx = Math.round(p.x * 2) / 2;
+  const sy = Math.round(p.y * 2) / 2;
+  const tx = Math.round(cardR.left * 2) / 2;
+  const ty = Math.round(Math.max(rightR.top + 56, Math.min(rightR.bottom - 20, cardR.top + 24)) * 2) / 2;
+  const key = `${sx},${sy},${tx},${ty},${p.occluded ? 1 : 0}`;
+  if (key === lastTetherKey) return;
+  lastTetherKey = key;
+
   const span = Math.max(48, Math.abs(tx - sx) * 0.48);
-  const d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${(sx + span).toFixed(1)} ${sy.toFixed(1)}, ${(tx - span).toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+  const d = `M ${sx} ${sy} C ${(sx + span).toFixed(1)} ${sy}, ${(tx - span).toFixed(1)} ${ty}, ${tx} ${ty}`;
   tetherGlow.setAttribute('d', d);
   tetherLine.setAttribute('d', d);
-  tetherSrc.setAttribute('cx', sx.toFixed(1));
-  tetherSrc.setAttribute('cy', sy.toFixed(1));
-  tetherDst.setAttribute('cx', tx.toFixed(1));
-  tetherDst.setAttribute('cy', ty.toFixed(1));
+  tetherSrc.setAttribute('cx', String(sx));
+  tetherSrc.setAttribute('cy', String(sy));
+  tetherDst.setAttribute('cx', String(tx));
+  tetherDst.setAttribute('cy', String(ty));
   tetherSvg.classList.toggle('occluded', p.occluded);
   tetherSvg.classList.add('visible');
 }
@@ -1771,6 +1952,21 @@ function renderComments() {
       }
       focusComment(c.id);
     };
+    const inlineInp = li.querySelector<HTMLInputElement>('.ic-note');
+    if (inlineInp && pending && pending.kind !== 'del') {
+      inlineInp.onkeydown = (ke) => {
+        if (ke.key === 'Enter') {
+          ke.preventDefault();
+          const note = inlineInp.value.trim() || undefined;
+          const kind = pending.kind as 'fixed' | 'wontfix';
+          pendingCardAction = null;
+          commitCommentAction(c, kind, note);
+        } else if (ke.key === 'Escape') {
+          pendingCardAction = null;
+          renderComments();
+        }
+      };
+    }
     ol.appendChild(li);
   }
 }
@@ -1786,8 +1982,8 @@ async function commitCommentAction(
 
   if (a === 'link') {
     setHash({ file: session.path, c: c.id });
-    await navigator.clipboard?.writeText(location.href).catch(() => {});
-    toast('Deep link copied to clipboard', 'ok', undefined, 2200);
+    const copied = await copyText(location.href);
+    toast(copied ? 'Deep link copied to clipboard' : 'URL updated — copy from address bar', copied ? 'ok' : 'info', undefined, 2600);
     return;
   }
 
@@ -1823,6 +2019,13 @@ async function commitCommentAction(
 function focusComment(id: string, fromPin = false) {
   activeId = id;
   const c = current?.doc.comments.find((x) => x.id === id);
+  // If user clicks or deep-links a resolved pin while Open filter is active, switch to All so the card is visible!
+  if (c && isClosed(c) && commentFilter === 'open') {
+    commentFilter = 'all';
+    for (const o of $$<HTMLButtonElement>('#filter-pills button')) {
+      o.classList.toggle('on', o.dataset.filter === 'all');
+    }
+  }
   const w = viewer.pinWorld(id);
   if (w) viewer.focus(w);
   if (c) selectMesh(viewer.meshes.find((m) => m.userData.part === c.part) ?? null);
@@ -1990,30 +2193,28 @@ shortcutsModal.onclick = (e) => {
 };
 
 // ---------- global keyboard shortcuts ----------
-document.addEventListener('keydown', (e) => {
-  if ((e.target as HTMLElement).matches('input, textarea, select')) return;
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
+function isTextEntryTarget(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.isContentEditable) return true;
+  if (el.matches('textarea, select')) return true;
+  if (el instanceof HTMLInputElement) {
+    return !['range', 'checkbox', 'radio', 'button', 'submit', 'file'].includes(el.type);
+  }
+  return false;
+}
 
+document.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
-  if (e.key === '?') {
-    shortcutsModal.hidden = !shortcutsModal.hidden;
-    return;
-  }
-  if (e.key === '/') {
-    e.preventDefault();
-    setLeftTab('models');
-    openLeftPanel();
-    searchInput.focus();
-    searchInput.select();
-    return;
-  }
+
+  // Always handle Escape first — even when focus is inside a composer textarea, search box, or slider!
   if (k === 'escape') {
-    if (!$('#handoff-modal').hidden) {
-      $('#handoff-modal').hidden = true;
-      return;
-    }
-    if (!shortcutsModal.hidden) {
-      shortcutsModal.hidden = true;
+    if (!viewPopover.hidden) { setViewMenu(false); return; }
+    if (!$('#handoff-modal').hidden) { $('#handoff-modal').hidden = true; return; }
+    if (!shortcutsModal.hidden) { shortcutsModal.hidden = true; return; }
+    if (document.activeElement === searchInput && searchInput.value) {
+      searchClear.click();
+      searchInput.blur();
       return;
     }
     if (pendingCardAction) {
@@ -2021,9 +2222,37 @@ document.addEventListener('keydown', (e) => {
       renderComments();
       return;
     }
+    if (document.activeElement instanceof HTMLElement && isTextEntryTarget(document.activeElement)) {
+      document.activeElement.blur();
+    }
     hideComposer();
     setMode('select');
     renderComments();
+    return;
+  }
+
+  if (isTextEntryTarget(e.target)) return;
+
+  // Suppress viewport & part-navigation shortcuts while a modal dialog is open
+  const modalOpen = !$('#handoff-modal').hidden || !shortcutsModal.hidden;
+  if (e.key === '?') {
+    if (!$('#handoff-modal').hidden) return;
+    shortcutsModal.hidden = !shortcutsModal.hidden;
+    return;
+  }
+  if (k === 'h' && shortcutsModal.hidden) {
+    if (!$('#handoff-modal').hidden) $('#handoff-modal').hidden = true;
+    else void openHandoffModal();
+    return;
+  }
+  if (modalOpen) return;
+
+  if (e.key === '/') {
+    e.preventDefault();
+    setLeftTab('models');
+    openLeftPanel();
+    searchInput.focus();
+    searchInput.select();
     return;
   }
   if (k === 's') setMode('select');
@@ -2036,7 +2265,6 @@ document.addEventListener('keydown', (e) => {
   else if (k === 'g') toggleEdges();
   else if (k === 'w') toggleWire();
   else if (k === 'b') toggleStageTheme();
-  else if (k === 'h') void openHandoffModal();
   else if (k === '[') $('#toggle-left').click();
   else if (k === ']') $('#toggle-right').click();
   else if (k === 'j' || e.key === 'ArrowDown') {
@@ -2057,7 +2285,8 @@ document.addEventListener('keydown', (e) => {
 function renderRevBar() {
   const bar = $('#rev-bar');
   const stepsEl = $('#rev-steps');
-  if (revHistory.length < 2 || !current) {
+  const nativeStep = desktop.isDesktop && (current?.ext === 'step' || current?.ext === 'stp');
+  if (revHistory.length < 2 || !current || nativeStep) {
     bar.hidden = true;
     return;
   }
@@ -2067,7 +2296,8 @@ function renderRevBar() {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = idx === revActiveIdx ? 'on' : '';
-    b.textContent = idx === revHistory.length - 1 ? `${snap.label} (Live)` : snap.label;
+    const isLive = snap.sha === liveDiskSha;
+    b.textContent = isLive ? `${snap.label} (Live)` : snap.label;
     b.dataset.tip = `Switch to ${snap.label} (${snap.sha.slice(0, 7)})`;
     b.onclick = () => {
       if (!current || idx === revActiveIdx) return;
@@ -2095,7 +2325,12 @@ $('#rev-diff-btn').onclick = () => {
     return;
   }
   if (!checks.hasBaseline()) {
-    toast('Capturing baseline first — update the model to compare', 'info');
+    try {
+      checks.captureBaseline(`${revHistory[revActiveIdx]?.label ?? 'current'} (${current?.sha.slice(0, 7) ?? ''})`);
+      toast('Captured current geometry as diff baseline — switch revisions or re-export to compare', 'info', undefined, 3600);
+    } catch (e) {
+      toast((e as Error).message, 'err');
+    }
     return;
   }
   setRightTab('checks');
@@ -2182,18 +2417,28 @@ let liveWatchStarted = false;
 function startLiveWatch() {
   if (liveWatchStarted || desktop.isDesktop) return;
   liveWatchStarted = true;
+  let backoffMs = 3000;
   const loop = async () => {
     while (true) {
       try {
         const res = await fetch(apiUrl('api/workspace/events'), {
           headers: { ...apiHeaders(), accept: 'text/event-stream' },
         });
-        if (!res.ok) break;
+        if (res.status === 401) {
+          $('#live-pill').hidden = true;
+          toast('Live watch paused: auth token rejected', 'warn', undefined, 6000);
+          return;
+        }
+        if (res.status === 404) return;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        backoffMs = 3000;
         $('#live-pill').hidden = false;
+        $('#agent-status-text').textContent = 'Ready · live hot-reload armed';
         await consumeSseStream(res, async (event, data) => {
           if (event === 'model-changed' && typeof data?.path === 'string') {
             const changedPath = data.path as string;
-            if (current && current.path === changedPath) {
+            // Only hot-reload if it matches the active model AND user is not actively navigating elsewhere
+            if (current && current.path === changedPath && (!requestedPath || requestedPath === changedPath)) {
               const rawItem = rawModels.find((r) => r.path === changedPath) ?? {
                 title: current.title,
                 path: changedPath,
@@ -2210,13 +2455,17 @@ function startLiveWatch() {
           } else if (event === 'workspace-changed') {
             await refreshWorkspaceCatalog();
           } else if (event === 'review-changed' && typeof data?.path === 'string') {
-            if (current && current.path === data.path && workspaceStore) {
+            const session = current;
+            const store = workspaceStore;
+            if (session && session.path === data.path && store) {
               try {
-                const disk = await workspaceStore.load(current.path, current.sha);
-                const merged = mergeDocs(disk, current.doc);
+                const disk = await store.load(session.path, session.sha);
+                // Guard against model switch while awaiting load!
+                if (current !== session) return;
+                const merged = mergeDocs(disk, session.doc);
                 const key = (d: ReviewDoc) => JSON.stringify([d.comments, d.deleted ?? []]);
-                if (key(merged) !== key(current.doc)) {
-                  Object.assign(current.doc, merged);
+                if (key(merged) !== key(session.doc)) {
+                  Object.assign(session.doc, merged);
                   syncCatalogOpenCount();
                   buildTree();
                   renderComments();
@@ -2231,10 +2480,12 @@ function startLiveWatch() {
           }
         });
       } catch {
-        /* reconnect */
+        /* reconnect with exponential backoff + jitter */
       }
       $('#live-pill').hidden = true;
-      await new Promise((r) => setTimeout(r, 3000));
+      const jitter = Math.round(Math.random() * 800);
+      await new Promise((r) => setTimeout(r, backoffMs + jitter));
+      backoffMs = Math.min(60_000, Math.round(backoffMs * 1.6));
     }
   };
   void loop();
@@ -2272,14 +2523,17 @@ function providerNameOf(id: string | null): string {
   return agentProviders.find((p) => p.id === id)?.name || id || 'Agent';
 }
 
-async function fetchWorkspaceContext() {
-  if (desktop.isDesktop || !workspaceStore || !current) return;
+async function fetchWorkspaceContext(forPath = current?.path) {
+  if (desktop.isDesktop || !workspaceStore || !forPath) return;
   try {
-    const res = await fetch(apiUrl(`api/workspace/context?path=${encodeURIComponent(current.path)}`), {
+    const res = await fetch(apiUrl(`api/workspace/context?path=${encodeURIComponent(forPath)}`), {
       headers: apiHeaders(),
     });
     if (!res.ok) return;
-    workspaceCtx = await res.json();
+    const data = (await res.json()) as WorkspaceContext;
+    // Discard stale context response if user switched models while fetching!
+    if (current?.path !== forPath) return;
+    workspaceCtx = data;
     updateAgentContextSummary();
     if (!$('#handoff-modal').hidden) renderHandoffModal();
   } catch {
@@ -2295,14 +2549,22 @@ function intentFromMadlib(): string {
   return focus ? `Focus on: ${focus}.` : `Preserve / do not alter: ${keep}.`;
 }
 
-async function persistHandoffToWorkspace(opts?: { writeMarkdown?: boolean; writeSnapshot?: boolean }): Promise<{ markdownPath?: string; snapshotPath?: string } | null> {
-  if (desktop.isDesktop || !workspaceStore || !current) return null;
-  const constraints = workspaceCtx?.handoff.constraints ?? [];
-  const journal = workspaceCtx?.handoff.journal ?? [];
-  const markdown = opts?.writeMarkdown ? compileHandoffMarkdown(intentFromMadlib()) : undefined;
-  const snapshotDataUrl = opts?.writeSnapshot && handoffOpts.snapshot ? viewer.screenshot() : undefined;
+async function persistHandoffToWorkspace(opts?: {
+  writeMarkdown?: boolean;
+  writeSnapshot?: boolean;
+  forPath?: string;
+  constraints?: string[];
+  journal?: JournalEntry[];
+}): Promise<{ markdownPath?: string; snapshotPath?: string } | null> {
+  const targetPath = opts?.forPath ?? current?.path;
+  if (desktop.isDesktop || !workspaceStore || !targetPath) return null;
+  const sameCtx = workspaceCtx?.modelPath === targetPath ? workspaceCtx : null;
+  const constraints = opts?.constraints ?? sameCtx?.handoff.constraints ?? [];
+  const journal = opts?.journal ?? sameCtx?.handoff.journal ?? [];
+  const markdown = opts?.writeMarkdown && current?.path === targetPath ? compileHandoffMarkdown(intentFromMadlib()) : undefined;
+  const snapshotDataUrl = opts?.writeSnapshot && handoffOpts.snapshot && current?.path === targetPath ? viewer.screenshot() : undefined;
   try {
-    const res = await fetch(apiUrl(`api/workspace/handoff?path=${encodeURIComponent(current.path)}`), {
+    const res = await fetch(apiUrl(`api/workspace/handoff?path=${encodeURIComponent(targetPath)}`), {
       method: 'PUT',
       headers: { ...apiHeaders(), 'content-type': 'application/json' },
       body: JSON.stringify({ constraints, journal, markdown, snapshotDataUrl }),
@@ -2317,8 +2579,13 @@ async function persistHandoffToWorkspace(opts?: { writeMarkdown?: boolean; write
 function renderAgentProviders() {
   const wrap = $('#agent-providers');
   wrap.innerHTML = '';
+  const hasBackend = agentProviders.some((p) => p.available);
+  $('#agent-send').toggleAttribute('disabled', !hasBackend || agentRunning);
+  for (const b of $$<HTMLButtonElement>('#agent-quick button')) {
+    b.disabled = !hasBackend || agentRunning;
+  }
   if (!agentProviders.length) {
-    wrap.innerHTML = `<span class="meta-text">Start in workspace mode to connect local agents</span>`;
+    wrap.innerHTML = `<span class="meta-text">Connect workspace + API token to run local agents (Copy Handoff works anytime)</span>`;
     return;
   }
   for (const p of agentProviders) {
@@ -2339,7 +2606,7 @@ function renderAgentProviders() {
         (workspaceCtx?.handoff.constraints.length ?? 0) > 0;
       if (prev && hasHistory) {
         handoffArmedForSwitch = true;
-        $('#handoff-banner-text').textContent = `Handoff armed: ${providerNameOf(prev)} → ${p.name} · Context Packet will sync on next turn`;
+        $('#handoff-banner-text').textContent = `Handoff armed: ${providerNameOf(prev)} → ${p.name} · synced automatically on next turn`;
         $('#handoff-banner').hidden = false;
       }
       renderAgentProviders();
@@ -2442,18 +2709,12 @@ function compileHandoffMarkdown(goal = '', opts = handoffOpts): string {
   if (opts.geom && current && viewer.model) {
     const st = viewer.stats();
     const meas = viewer.measure.entries();
-    // Exact part-local CAD coordinate box (unshifted, in CAD mm frame)
-    const cadBox = new THREE.Box3();
-    for (const m of viewer.meshes) {
-      if (!m.visible || m.userData.kind === 'modifier') continue;
-      m.geometry.computeBoundingBox();
-      if (m.geometry.boundingBox) cadBox.union(m.geometry.boundingBox);
-    }
+    const cb = viewer.cadBounds();
     lines.push(`## Exact 3D Geometry & Inspection Telemetry`);
-    lines.push(`- **Size (mm):** ${st.size[0].toFixed(2)} × ${st.size[1].toFixed(2)} × ${st.size[2].toFixed(2)} mm`);
-    if (!cadBox.isEmpty()) {
+    lines.push(`- **CAD Size (mm):** ${st.size[0].toFixed(2)} × ${st.size[1].toFixed(2)} × ${st.size[2].toFixed(2)} mm`);
+    if (cb) {
       const f = (n: number) => n.toFixed(2);
-      lines.push(`- **CAD Local Extents (mm):** X [${f(cadBox.min.x)}, ${f(cadBox.max.x)}] · Y [${f(cadBox.min.y)}, ${f(cadBox.max.y)}] · Z [${f(cadBox.min.z)}, ${f(cadBox.max.z)}]`);
+      lines.push(`- **CAD Local Extents (mm):** X [${f(cb.min[0])}, ${f(cb.max[0])}] · Y [${f(cb.min[1])}, ${f(cb.max[1])}] · Z [${f(cb.min[2])}, ${f(cb.max[2])}]`);
     }
     if (st.volumeCm3 > 0.05) {
       lines.push(`- **Volume / Mass:** ${st.volumeCm3.toFixed(1)} cm³ (~${Math.round(st.petgGrams)} g solid PETG) · ${st.tris.toLocaleString('en-US')} tris · ${st.bodies} ${st.bodies === 1 ? 'body' : 'bodies'}`);
@@ -2502,7 +2763,7 @@ function compileHandoffMarkdown(goal = '', opts = handoffOpts): string {
   if (opts.git && workspaceCtx?.git?.codeDiff) {
     lines.push(`## Uncommitted CAD Script Diff (Recent Parameter Edits)`);
     lines.push('```diff');
-    lines.push(workspaceCtx.git.codeDiff);
+    lines.push(sanitizeMdFence(workspaceCtx.git.codeDiff));
     lines.push('```');
     lines.push('');
   }
@@ -2513,12 +2774,12 @@ function compileHandoffMarkdown(goal = '', opts = handoffOpts): string {
       lines.push(`## Open Spatial Review Pins (${openPins.length})`);
       openPins.forEach((c, idx) => {
         lines.push(`${idx + 1}. **[${c.severity.toUpperCase()} · ${c.status}]** \`id=${c.id}\` on \`${c.part}\` at \`[${c.anchor.p.join(', ')}]\` mm (normal \`[${c.anchor.n.join(', ')}]\`)`);
-        lines.push(`   - Issue: ${c.text}`);
-        if (c.fix) lines.push(`   - Suggested fix: ${c.fix}`);
-        if (c.proposal?.note) lines.push(`   - Latest proposal (${c.proposal.by}): ${c.proposal.note}`);
+        lines.push(`   - Issue: ${sanitizeMdFence(c.text)}`);
+        if (c.fix) lines.push(`   - Suggested fix: ${sanitizeMdFence(c.fix)}`);
+        if (c.proposal?.note) lines.push(`   - Latest proposal (${c.proposal.by}): ${sanitizeMdFence(c.proposal.note)}`);
         if (c.thread?.length) {
           const last = c.thread[c.thread.length - 1];
-          lines.push(`   - Latest reply (${last.by}): ${last.text}`);
+          lines.push(`   - Latest reply (${last.by}): ${sanitizeMdFence(last.text)}`);
         }
       });
       lines.push('');
@@ -2656,8 +2917,8 @@ $('#ho-intent-do').oninput = renderHandoffModal;
 $('#ho-intent-keep').oninput = renderHandoffModal;
 $('#ho-copy').onclick = async () => {
   const md = compileHandoffMarkdown(intentFromMadlib());
-  await navigator.clipboard?.writeText(md).catch(() => {});
-  toast(`Copied Handoff (~${Math.ceil(md.length / 4)} tokens)`, 'ok', undefined, 2600);
+  const ok = await copyText(md);
+  toast(ok ? `Copied Handoff (~${Math.ceil(md.length / 4)} tokens)` : 'Clipboard blocked — select text in preview to copy', ok ? 'ok' : 'warn', undefined, 3200);
 };
 
 $('#ho-save-disk').onclick = async () => {
@@ -2668,8 +2929,9 @@ $('#ho-save-disk').onclick = async () => {
       'ok',
       {
         label: 'Copy path',
-        onClick: () => {
-          navigator.clipboard?.writeText(`Read ${saved.markdownPath}${saved.snapshotPath ? ` and inspect ${saved.snapshotPath}` : ''}`).catch(() => {});
+        onClick: async () => {
+          const ok = await copyText(`Read ${saved.markdownPath}${saved.snapshotPath ? ` and inspect ${saved.snapshotPath}` : ''}`);
+          if (!ok) toast('Clipboard unavailable on this origin', 'warn', undefined, 2400);
         },
       },
       5000,
@@ -2685,9 +2947,16 @@ function formatAgentProse(raw: string): string {
     .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
 }
 
+function smartScrollFeed(feed: HTMLElement) {
+  // Only stick to bottom if the reader hasn't scrolled up to read earlier messages
+  if (feed.scrollHeight - feed.scrollTop - feed.clientHeight < 88) {
+    feed.scrollTop = feed.scrollHeight;
+  }
+}
+
 function appendAgentModelEvent(partName: string, revLabel: string) {
   const feed = $('#agent-feed');
-  if (!feed.querySelector('.ag-msg')) return; // don't replace welcome screen if unused
+  if (!feed.querySelector('.ag-msg')) return;
   const card = document.createElement('div');
   card.className = 'ag-msg event-card';
   card.innerHTML = `<span>Updated <strong>${esc(partName)}</strong> (${esc(revLabel)})</span>`;
@@ -2701,27 +2970,35 @@ function appendAgentModelEvent(partName: string, revLabel: string) {
   };
   card.appendChild(btn);
   feed.appendChild(card);
-  feed.scrollTop = feed.scrollHeight;
+  smartScrollFeed(feed);
 }
 
-async function runAgentPrompt(userText: string, forceHandoff = false) {
+async function runAgentPrompt(userText: string, forceHandoff = false): Promise<boolean> {
   const trimmed = userText.trim();
-  if (!trimmed || agentRunning) return;
+  if (!trimmed || agentRunning) return false;
   if (!selectedProvider) {
-    toast('No local agent CLI detected — open Context Packet (H) to copy or save HANDOFF.md', 'warn', undefined, 5000);
-    return;
+    toast('No local agent connected — use Copy Handoff or Details (H) to share with any external agent', 'warn', undefined, 4500);
+    return false;
   }
 
+  // Reserve client run lock immediately BEFORE any await!
+  agentRunning = true;
+  agentAbort = new AbortController();
   const prov = selectedProvider;
   const provLabel = providerNameOf(prov);
+  const targetPath = current?.path ?? '';
+  const targetSha = current?.sha ?? '';
+  const sessionKey = `${prov}:${targetPath}`;
   const attachChecked = $<HTMLInputElement>('#agent-attach-ctx').checked;
-  const isNewSession = !agentSessions[prov];
+  const isNewSession = !agentSessions[sessionKey];
   const includeFullContext = forceHandoff || handoffArmedForSwitch || (attachChecked && isNewSession);
 
-  if (includeFullContext && current && workspaceStore) {
-    // Save fresh viewport PNG + HANDOFF.md so the CLI agent can visually inspect view.png too!
-    await persistHandoffToWorkspace({ writeMarkdown: true, writeSnapshot: handoffOpts.snapshot });
-  }
+  $('#agent-send').hidden = true;
+  $('#agent-stop').hidden = false;
+  $('#tab-agent-dot').hidden = false;
+  $('#agent-status-text').textContent = `${provLabel} working…`;
+  renderAgentProviders();
+
   const fullPrompt = buildAgentPrompt(trimmed, includeFullContext);
   handoffArmedForSwitch = false;
   $('#handoff-banner').hidden = true;
@@ -2729,13 +3006,11 @@ async function runAgentPrompt(userText: string, forceHandoff = false) {
   const feed = $('#agent-feed');
   feed.querySelector('.agent-welcome')?.remove();
 
-  // User bubble
   const uEl = document.createElement('div');
   uEl.className = 'ag-msg user';
   uEl.textContent = trimmed;
   feed.appendChild(uEl);
 
-  // Live streaming bot card
   const bEl = document.createElement('div');
   bEl.className = 'ag-msg bot';
   bEl.innerHTML = `<div class="ag-head"><span class="ag-prov">${esc(provLabel)}${includeFullContext ? ' · Handoff synced' : ''}</span><span class="ag-timer">Running…</span></div>
@@ -2750,20 +3025,20 @@ async function runAgentPrompt(userText: string, forceHandoff = false) {
   let accText = '';
   const toolLog: string[] = [];
 
-  agentRunning = true;
-  agentAbort = new AbortController();
-  $('#agent-send').hidden = true;
-  $('#agent-stop').hidden = false;
-  $('#tab-agent-dot').hidden = false;
-  $('#agent-status-text').textContent = `${provLabel} working…`;
-  renderAgentProviders();
-
   const t0 = Date.now();
   const tick = setInterval(() => {
     timerEl.textContent = `${Math.floor((Date.now() - t0) / 1000)}s`;
   }, 1000);
 
   try {
+    if (includeFullContext && targetPath && workspaceStore) {
+      await persistHandoffToWorkspace({
+        forPath: targetPath,
+        writeMarkdown: true,
+        writeSnapshot: handoffOpts.snapshot,
+      });
+    }
+
     const res = await fetch(apiUrl('api/agent/run'), {
       method: 'POST',
       headers: { ...apiHeaders(), 'content-type': 'application/json', accept: 'text/event-stream' },
@@ -2771,7 +3046,7 @@ async function runAgentPrompt(userText: string, forceHandoff = false) {
         provider: prov,
         prompt: fullPrompt,
         mode: 'edit',
-        sessionId: agentSessions[prov],
+        sessionId: agentSessions[sessionKey],
       }),
       signal: agentAbort.signal,
     });
@@ -2783,12 +3058,12 @@ async function runAgentPrompt(userText: string, forceHandoff = false) {
 
     await consumeSseStream(res, (event, data) => {
       if (event === 'session' && typeof data?.sessionId === 'string') {
-        agentSessions[prov] = data.sessionId;
+        agentSessions[sessionKey] = data.sessionId;
       } else if (event === 'text') {
         if (typeof data?.delta === 'string') accText += data.delta;
         else if (typeof data?.text === 'string') accText = accText ? `${accText}\n${data.text}` : data.text;
         textEl.innerHTML = formatAgentProse(accText);
-        feed.scrollTop = feed.scrollHeight;
+        smartScrollFeed(feed);
       } else if (event === 'tool') {
         const tName = String(data?.name || 'Tool');
         const tDetail = String(data?.detail || '');
@@ -2797,37 +3072,39 @@ async function runAgentPrompt(userText: string, forceHandoff = false) {
         chip.className = 'ag-tool';
         chip.innerHTML = `<span class="ag-tool-name">${esc(tName)}</span><span class="ag-tool-detail">${esc(tDetail)}</span>`;
         toolsEl.appendChild(chip);
-        feed.scrollTop = feed.scrollHeight;
+        smartScrollFeed(feed);
       } else if (event === 'error' && data?.message) {
         const errBox = document.createElement('div');
         errBox.className = 'ag-err';
         errBox.textContent = String(data.message);
         bEl.appendChild(errBox);
-        feed.scrollTop = feed.scrollHeight;
+        smartScrollFeed(feed);
       } else if (event === 'done') {
-        if (data?.sessionId) agentSessions[prov] = String(data.sessionId);
+        if (data?.sessionId) agentSessions[sessionKey] = String(data.sessionId);
         const secs = ((Number(data?.ms) || Date.now() - t0) / 1000).toFixed(1);
         timerEl.textContent = data?.ok ? `Done · ${secs}s` : `Exited ${data?.code ?? 1} · ${secs}s`;
       }
     });
 
-    // Record compressed turn into shared cross-agent Design Journal so switching agents never loses momentum!
-    if (accText.trim() || toolLog.length) {
-      if (!workspaceCtx) {
-        workspaceCtx = { rootName: '', modelPath: current?.path ?? null, git: null, relatedSources: [], handoff: { constraints: [], journal: [] } };
-      }
-      const cleanSummary = accText.replace(/\s+/g, ' ').trim().slice(0, 260);
-      workspaceCtx.handoff.journal.push({
+    // Record compressed turn against the ORIGINAL targetPath & targetSha (never corrupts a newly opened model!)
+    if ((accText.trim() || toolLog.length) && targetPath) {
+      const entry: JournalEntry = {
         id: newId(),
         provider: provLabel,
         prompt: trimmed.slice(0, 140),
-        summary: cleanSummary,
+        summary: accText.replace(/\s+/g, ' ').trim().slice(0, 260),
         tools: toolLog.slice(-6),
         at: new Date().toISOString(),
-        rev: current?.sha.slice(0, 8),
-      });
-      await persistHandoffToWorkspace({ writeMarkdown: true });
-      await fetchWorkspaceContext();
+        rev: targetSha ? targetSha.slice(0, 8) : undefined,
+      };
+      if (current?.path === targetPath) {
+        if (!workspaceCtx) {
+          workspaceCtx = { rootName: '', modelPath: targetPath, git: null, relatedSources: [], handoff: { constraints: [], journal: [] } };
+        }
+        workspaceCtx.handoff.journal.push(entry);
+        await persistHandoffToWorkspace({ forPath: targetPath, writeMarkdown: true });
+        await fetchWorkspaceContext(targetPath);
+      }
     }
   } catch (err) {
     if ((err as Error)?.name === 'AbortError') {
@@ -2846,36 +3123,46 @@ async function runAgentPrompt(userText: string, forceHandoff = false) {
     $('#agent-send').hidden = false;
     $('#agent-stop').hidden = true;
     $('#tab-agent-dot').hidden = true;
-    $('#agent-status-text').textContent = 'Ready · live hot-reload armed';
+    $('#agent-status-text').textContent = $('#live-pill').hidden ? 'Ready' : 'Ready · live hot-reload armed';
     renderAgentProviders();
     updateAgentContextSummary();
   }
+  return true;
 }
 
+// Synchronous clipboard copy (no await fetch before write — preserves Safari user gesture!)
 $('#agent-copy-ctx').onclick = async () => {
-  await fetchWorkspaceContext();
   const md = compileHandoffMarkdown('');
-  await navigator.clipboard?.writeText(md).catch(() => {});
-  toast(`Copied Handoff Packet (~${Math.ceil(md.length / 4)} tokens)`, 'ok', undefined, 2600);
+  const ok = await copyText(md);
+  toast(
+    ok ? `Copied Handoff (~${Math.ceil(md.length / 4)} tokens)` : 'Clipboard blocked — open Details (H) to copy',
+    ok ? 'ok' : 'warn',
+    ok ? undefined : { label: 'Open Details', onClick: () => void openHandoffModal() },
+    3200,
+  );
 };
 
 function bindQuickChips() {
+  const hasBackend = agentProviders.some((p) => p.available);
   for (const b of $$<HTMLButtonElement>('#agent-quick button')) {
+    b.disabled = !hasBackend || agentRunning;
     b.onclick = () => {
       const q = b.dataset.q;
       if (q === 'fix-pins') {
         void runAgentPrompt('Claim and address all open review pins on this part, rebuild and re-export the updated STL/STEP in place, and mark each pin proposed with a summary.');
       } else if (q === 'inspect') {
-        void runAgentPrompt('Audit the CAD script for this part for printability, fastener clearances, thin walls, and overhang risks, and summarize concrete fixes without modifying files yet.');
-      } else if (q === 'chamfer') {
-        void runAgentPrompt('Add clean 0.6 mm lead-in chamfers on exposed mating/fastener edges of this part, verify geometry is watertight, and re-export in place.');
+        void runAgentPrompt('Review this part for geometry issues, tolerances, and printability, and summarize findings without modifying files yet.');
       }
     };
   }
 }
 
 $('#agent-new').onclick = () => {
-  if (selectedProvider) delete agentSessions[selectedProvider];
+  if (agentRunning) {
+    toast('Stop the active run before starting a new chat', 'warn', undefined, 2200);
+    return;
+  }
+  if (selectedProvider && current) delete agentSessions[`${selectedProvider}:${current.path}`];
   handoffArmedForSwitch = false;
   $('#handoff-banner').hidden = true;
   agentInput.value = '';
@@ -2883,12 +3170,11 @@ $('#agent-new').onclick = () => {
   const feed = $('#agent-feed');
   feed.innerHTML = `<div class="agent-welcome">
     <div class="aw-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 14.6 9.4 21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3Z"/></svg></div>
-    <strong>Fresh agent session ready</strong>
-    <p>Pinned constraints &amp; review history stay synced automatically. Open <b>Context Packet (H)</b> to inspect or hand off to any external chat.</p>
+    <strong>Fresh session ready</strong>
+    <p>Pin spots on the 3D part or ask your connected agent below. Updated exports reload in place with automatic diff.</p>
     <div class="agent-quick-chips" id="agent-quick">
-      <button type="button" data-q="fix-pins">Fix open pins &amp; re-export</button>
-      <button type="button" data-q="inspect">Audit tolerances &amp; printability</button>
-      <button type="button" data-q="chamfer">Add 0.6 mm lead-in chamfers</button>
+      <button type="button" data-q="fix-pins">Address open pins &amp; re-export</button>
+      <button type="button" data-q="inspect">Review geometry &amp; printability</button>
     </div>
   </div>`;
   bindQuickChips();
@@ -2919,11 +3205,21 @@ agentForm.onsubmit = (e) => {
   e.preventDefault();
   const txt = agentInput.value.trim();
   if (!txt) return;
+  // Never discard typed text if a run is in progress or no backend is available!
+  if (agentRunning) {
+    toast('Wait for the current run to finish or click Stop', 'info', undefined, 2200);
+    return;
+  }
+  if (!selectedProvider) {
+    toast('No local agent connected — use Copy Handoff to share with an external agent', 'warn', undefined, 4000);
+    return;
+  }
   agentInput.value = '';
   resizeAgentInput();
   void runAgentPrompt(txt);
 };
 
+renderAgentProviders();
 bindQuickChips();
 
 $('#dispatch-pins-btn').onclick = () => {

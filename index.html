@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
   <title>TandemCAD Studio</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2311141a'/%3E%3Cpath d='M16 5.5 25.5 11v10L16 26.5 6.5 21V11L16 5.5Z' fill='none' stroke='%23f59e0b' stroke-width='2' stroke-linejoin='round'/%3E%3Cpath d='M16 16v10.5M16 16 25.5 11M16 16 6.5 11' fill='none' stroke='%23f59e0b' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/src/style.css" />
+  <link rel="stylesheet" href="./src/style.css" />
 </head>
 <body>
   <header id="topbar">
@@ -47,20 +47,20 @@
         <input id="file" type="file" accept=".3mf,.step,.stp,.stl,.glb,.gltf" hidden />
       </label>
 
-      <div class="seg-pill" id="modes" role="tablist" aria-label="Interaction mode">
-        <button type="button" data-mode="select" class="on" title="Orbit & select bodies (S)">
+      <div class="seg-pill" id="modes" role="group" aria-label="Interaction mode">
+        <button type="button" data-mode="select" class="on" aria-pressed="true" title="Orbit & select bodies (S)">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <path d="M5 3.5 15.5 10l-4.6 1.2L9 16 5 3.5Z"/>
           </svg>
           <span>Select</span>
         </button>
-        <button type="button" data-mode="pin" title="Click any surface to pin a review note (C)">
+        <button type="button" data-mode="pin" aria-pressed="false" title="Click any surface to pin a review note (C)">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <path d="M10 17s5.5-4.3 5.5-8.5a5.5 5.5 0 1 0-11 0C4.5 12.7 10 17 10 17Z"/><circle cx="10" cy="8.5" r="1.8"/>
           </svg>
           <span>Pin</span>
         </button>
-        <button type="button" data-mode="measure" title="Measure point distance or face angle (M)">
+        <button type="button" data-mode="measure" aria-pressed="false" title="Measure point distance or face angle (M)">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <path d="M3.5 13.5 13.5 3.5l3 3-10 10-3-3Z"/><path d="m7.5 9.5 1.5 1.5m1.5-4.5 1.5 1.5"/>
           </svg>
@@ -70,55 +70,83 @@
     </div>
 
     <div class="tb-right">
-      <div class="finish-bar" id="finish-bar" role="group" aria-label="Surface material finish">
-        <button type="button" data-finish="white" class="swatch-btn on" title="Studio White PETG">
-          <span class="swatch sw-white"></span>
-        </button>
-        <button type="button" data-finish="black" class="swatch-btn" title="Charcoal PETG">
-          <span class="swatch sw-black"></span>
-        </button>
-        <button type="button" data-finish="clay" class="swatch-btn" title="Machined Clay">
-          <span class="swatch sw-clay"></span>
-        </button>
-        <button type="button" data-finish="palette" class="swatch-btn" title="Multi-Body Palette">
-          <span class="swatch sw-palette"></span>
-        </button>
+      <div class="tb-display-inline">
+        <div class="finish-bar" id="finish-bar" role="group" aria-label="Surface material finish">
+          <button type="button" data-finish="white" class="swatch-btn on" aria-label="Studio White PETG" title="Studio White PETG">
+            <span class="swatch sw-white"></span>
+          </button>
+          <button type="button" data-finish="black" class="swatch-btn" aria-label="Charcoal PETG" title="Charcoal PETG">
+            <span class="swatch sw-black"></span>
+          </button>
+          <button type="button" data-finish="clay" class="swatch-btn" aria-label="Machined Clay" title="Machined Clay">
+            <span class="swatch sw-clay"></span>
+          </button>
+          <button type="button" data-finish="palette" class="swatch-btn" aria-label="Multi-Body Palette" title="Multi-Body Palette">
+            <span class="swatch sw-palette"></span>
+          </button>
+        </div>
+
+        <div class="tb-group">
+          <button id="btn-edges" type="button" class="icon-btn on" aria-pressed="true" title="Toggle technical crease edges (G)" aria-label="Crease edges">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 3 16.5 6.8v6.4L10 17l-6.5-3.8V6.8L10 3Z"/><path d="M10 10v7m0-7 6.5-3.2M10 10 3.5 6.8"/>
+            </svg>
+          </button>
+          <button id="btn-wire" type="button" class="icon-btn" aria-pressed="false" title="Toggle mesh wireframe (W)" aria-label="Wireframe">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10" cy="10" r="6.8"/><ellipse cx="10" cy="10" rx="3.1" ry="6.8"/><path d="M3.5 10h13"/>
+            </svg>
+          </button>
+          <button id="btn-grid" type="button" class="icon-btn on" aria-pressed="true" title="Toggle floor grid" aria-label="Floor grid">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3.5 6.5h13M3.5 10h13M3.5 13.5h13M6.5 3.5v13M10 3.5v13M13.5 3.5v13"/>
+            </svg>
+          </button>
+          <button id="btn-stage-theme" type="button" class="icon-btn" aria-pressed="false" title="Toggle light / dark stage backdrop (B)" aria-label="Stage backdrop">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10" cy="10" r="3.4"/><path d="M10 2.8v1.8M10 15.4v1.8M2.8 10h1.8M15.4 10h1.8M4.9 4.9l1.3 1.3M13.8 13.8l1.3 1.3M15.1 4.9l-1.3 1.3M6.2 13.8l-1.3 1.3"/>
+            </svg>
+          </button>
+          <button id="btn-shot" type="button" class="icon-btn" title="Save viewport screenshot PNG" aria-label="Screenshot">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3.5 7.5a2 2 0 0 1 2-2h1.6l1.1-1.6h3.6l1.1 1.6h1.6a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-7Z"/><circle cx="10" cy="11" r="2.6"/>
+            </svg>
+          </button>
+          <button id="btn-keys" type="button" class="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10" cy="10" r="7.2"/><path d="M8.2 7.8a1.9 1.9 0 0 1 3.7.6c0 1.3-1.9 1.7-1.9 3"/><circle cx="10" cy="14" r=".7" fill="currentColor"/>
+            </svg>
+          </button>
+        </div>
       </div>
 
-      <div class="tb-group">
-        <button id="btn-edges" type="button" class="icon-btn on" title="Toggle technical crease edges (G)" aria-label="Crease edges">
-          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M10 3 16.5 6.8v6.4L10 17l-6.5-3.8V6.8L10 3Z"/><path d="M10 10v7m0-7 6.5-3.2M10 10 3.5 6.8"/>
-          </svg>
-        </button>
-        <button id="btn-wire" type="button" class="icon-btn" title="Toggle mesh wireframe (W)" aria-label="Wireframe">
-          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="10" cy="10" r="6.8"/><ellipse cx="10" cy="10" rx="3.1" ry="6.8"/><path d="M3.5 10h13"/>
-          </svg>
-        </button>
-        <button id="btn-grid" type="button" class="icon-btn on" title="Toggle floor grid" aria-label="Floor grid">
-          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3.5 6.5h13M3.5 10h13M3.5 13.5h13M6.5 3.5v13M10 3.5v13M13.5 3.5v13"/>
-          </svg>
-        </button>
-        <button id="btn-stage-theme" type="button" class="icon-btn" title="Toggle light / dark stage backdrop (B)" aria-label="Stage backdrop">
-          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="10" cy="10" r="3.4"/><path d="M10 2.8v1.8M10 15.4v1.8M2.8 10h1.8M15.4 10h1.8M4.9 4.9l1.3 1.3M13.8 13.8l1.3 1.3M15.1 4.9l-1.3 1.3M6.2 13.8l-1.3 1.3"/>
-          </svg>
-        </button>
-        <button id="btn-shot" type="button" class="icon-btn" title="Save viewport screenshot PNG" aria-label="Screenshot">
-          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3.5 7.5a2 2 0 0 1 2-2h1.6l1.1-1.6h3.6l1.1 1.6h1.6a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-7Z"/><circle cx="10" cy="11" r="2.6"/>
-          </svg>
-        </button>
-        <button id="btn-keys" type="button" class="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
+      <div class="view-menu-wrap">
+        <button id="btn-view-menu" type="button" class="icon-btn view-menu-btn" aria-expanded="false" aria-haspopup="true" title="Display, finish &amp; stage options" aria-label="View options">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="10" cy="10" r="7.2"/><path d="M8.2 7.8a1.9 1.9 0 0 1 3.7.6c0 1.3-1.9 1.7-1.9 3"/><circle cx="10" cy="14" r=".7" fill="currentColor"/>
+            <circle cx="10" cy="10" r="2.7"/><path d="M3 10s2.8-5 7-5 7 5 7 5-2.8 5-7 5-7-5-7-5Z"/>
           </svg>
         </button>
+        <div id="view-popover" class="view-popover" hidden>
+          <div class="vp-label">Material Finish</div>
+          <div class="vp-finishes" id="vp-finishes">
+            <button type="button" data-finish="white" class="vp-fin on"><span class="swatch sw-white"></span><span>White</span></button>
+            <button type="button" data-finish="black" class="vp-fin"><span class="swatch sw-black"></span><span>Charcoal</span></button>
+            <button type="button" data-finish="clay" class="vp-fin"><span class="swatch sw-clay"></span><span>Clay</span></button>
+            <button type="button" data-finish="palette" class="vp-fin"><span class="swatch sw-palette"></span><span>Multi</span></button>
+          </div>
+          <div class="vp-label">Display</div>
+          <div class="vp-toggles">
+            <button type="button" data-vact="edges" class="vp-btn on">Crease Edges</button>
+            <button type="button" data-vact="wire" class="vp-btn">Wireframe</button>
+            <button type="button" data-vact="grid" class="vp-btn on">Floor Grid</button>
+            <button type="button" data-vact="stage" class="vp-btn">Light Stage</button>
+            <button type="button" data-vact="shot" class="vp-btn">Screenshot PNG</button>
+            <button type="button" data-vact="keys" class="vp-btn">Shortcuts (?)</button>
+          </div>
+        </div>
       </div>
 
-      <button id="toggle-right" type="button" class="review-toggle" title="Toggle inspector drawer (])" aria-label="Toggle inspector drawer">
+      <button id="toggle-right" type="button" class="review-toggle" aria-expanded="true" title="Toggle studio panel (])" aria-label="Toggle studio panel">
         <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v6A2.5 2.5 0 0 1 13.5 14H8l-4 3v-3.5"/>
         </svg>
@@ -141,7 +169,7 @@
           <svg class="search-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
             <circle cx="8.8" cy="8.8" r="5.3"/><path d="m13 13 3.6 3.6"/>
           </svg>
-          <input id="part-search" type="text" placeholder="Filter parts…  /" autocomplete="off" spellcheck="false" />
+          <input id="part-search" type="text" placeholder="Filter parts…" aria-label="Filter parts" autocomplete="off" spellcheck="false" />
           <button id="part-search-clear" type="button" class="search-clear" hidden aria-label="Clear search">×</button>
         </div>
 
@@ -149,7 +177,8 @@
 
         <div class="models-meta">
           <span id="models-summary" class="meta-text">Scanning workspace…</span>
-          <label class="toggle-mini" title="Hide unpulled Git LFS pointer fixtures">
+          <button id="drawer-open-file" type="button" class="ghost-btn drawer-file-btn">Open File…</button>
+          <label id="hide-lfs-wrap" class="toggle-mini" title="Hide unpulled Git LFS pointer fixtures">
             <input id="hide-lfs" type="checkbox" checked />
             <span>Hide LFS</span>
             <span id="lfs-count" class="lfs-cnt"></span>
@@ -186,39 +215,39 @@
         <button id="loading-cancel" type="button" class="ghost-btn">Cancel</button>
       </div>
 
-      <!-- Top-center toast stack -->
+      <!-- Coordinated Top HUD Row (never collides across phone / Duo / laptop / desktop!) -->
+      <div class="stage-top-hud">
+        <div id="mode-hint" class="mode-hint" hidden></div>
+
+        <div id="rev-bar" class="hud-pill rev-bar" hidden>
+          <span class="rev-live-tag"><span class="live-pulse"></span>Live</span>
+          <div id="rev-steps" class="rev-steps"></div>
+          <button id="rev-diff-btn" type="button" class="mini-btn" title="Toggle signed millimeter diff against previous snapshot">Diff</button>
+        </div>
+
+        <div id="part-nav" class="hud-pill part-nav" hidden>
+          <button id="nav-prev" type="button" class="hud-btn" title="Previous part (K or ↑)" aria-label="Previous part">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5 5.5 8 10 12.5"/></svg>
+          </button>
+          <span id="nav-pos" class="nav-pos">1 / 1</span>
+          <button id="nav-next" type="button" class="hud-btn" title="Next part (J or ↓)" aria-label="Next part">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Toast stack positioned cleanly below top HUD -->
       <div id="toasts" class="toast-stack" aria-live="polite"></div>
-
-      <!-- Top-center Live Revision Scrubber (appears when model updates live!) -->
-      <div id="rev-bar" class="hud-pill rev-bar" hidden>
-        <span class="rev-live-tag"><span class="live-pulse"></span>Live Revision</span>
-        <div id="rev-steps" class="rev-steps"></div>
-        <button id="rev-diff-btn" type="button" class="mini-btn" title="Toggle signed millimeter diff against previous snapshot">Diff</button>
-      </div>
-
-      <!-- Top-left subtle interaction mode hint -->
-      <div id="mode-hint" class="mode-hint" hidden></div>
-
-      <!-- Top-right quick part stepper -->
-      <div id="part-nav" class="hud-pill part-nav" hidden>
-        <button id="nav-prev" type="button" class="hud-btn" title="Previous part (K or ↑)" aria-label="Previous part">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5 5.5 8 10 12.5"/></svg>
-        </button>
-        <span id="nav-pos" class="nav-pos">1 / 1</span>
-        <button id="nav-next" type="button" class="hud-btn" title="Next part (J or ↓)" aria-label="Next part">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
-        </button>
-      </div>
 
       <!-- Bottom-left CAD telemetry readout -->
       <div id="telemetry" class="hud-pill telemetry" hidden>
         <span id="tel-dims" class="tel-item tel-strong"></span>
-        <span class="tel-sep"></span>
-        <span id="tel-vol" class="tel-item"></span>
-        <span class="tel-sep"></span>
-        <span id="tel-tris" class="tel-item"></span>
-        <span class="tel-sep"></span>
-        <span id="tel-rev" class="tel-item tel-dim"></span>
+        <span class="tel-sep tel-opt-1"></span>
+        <span id="tel-vol" class="tel-item tel-opt-1"></span>
+        <span class="tel-sep tel-opt-2"></span>
+        <span id="tel-tris" class="tel-item tel-opt-2"></span>
+        <span class="tel-sep tel-opt-3"></span>
+        <span id="tel-rev" class="tel-item tel-dim tel-opt-3"></span>
       </div>
 
       <!-- Bottom-center contextual floating tool dock (Section / Explode / Measure) -->
@@ -459,20 +488,19 @@
                 <path d="M12 3 14.6 9.4 21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3Z"/>
               </svg>
             </div>
-            <strong>Iterate on CAD live with your agent</strong>
-            <p>Pin issues on the 3D model, dispatch them to Antigravity, Claude Code, or Codex, and watch geometry updates stream straight into the viewport with instant 3D diff.</p>
+            <strong>Iterate directly on this model</strong>
+            <p>Pin spots on the 3D part or ask your connected agent below. Updated exports reload in place with automatic before/after diff.</p>
             <div class="agent-quick-chips" id="agent-quick">
-              <button type="button" data-q="fix-pins">Fix open pins &amp; re-export</button>
-              <button type="button" data-q="inspect">Audit tolerances &amp; printability</button>
-              <button type="button" data-q="chamfer">Add 0.6 mm lead-in chamfers</button>
+              <button type="button" data-q="fix-pins">Address open pins &amp; re-export</button>
+              <button type="button" data-q="inspect">Review geometry &amp; printability</button>
             </div>
           </div>
         </div>
 
         <form id="agent-form" class="agent-composer">
-          <textarea id="agent-input" rows="2" placeholder="Ask your connected agent to modify this part… (↵ send · ⇧↵ newline)"></textarea>
+          <textarea id="agent-input" rows="2" placeholder="Ask your connected agent… (↵ send · ⇧↵ newline)"></textarea>
           <div class="agent-composer-foot">
-            <span id="agent-status-text" class="meta-text">Ready · live hot-reload armed</span>
+            <span id="agent-status-text" class="meta-text">Ready</span>
             <div class="composer-acts">
               <button id="agent-stop" type="button" class="btn-danger" hidden>Stop</button>
               <button id="agent-send" type="submit" class="btn-primary">Run</button>
@@ -528,8 +556,10 @@
           <div class="key-row"><kbd>X</kbd><span>Toggle section cut plane</span></div>
           <div class="key-row"><kbd>E</kbd><span>Toggle explode dock</span></div>
           <div class="key-row"><kbd>G</kbd><span>Toggle crease edge overlay</span></div>
+          <div class="key-row"><kbd>W</kbd><span>Toggle mesh wireframe</span></div>
           <div class="key-row"><kbd>B</kbd><span>Toggle light / dark stage</span></div>
           <div class="key-row"><kbd>H</kbd><span>Export Context Details</span></div>
+          <div class="key-row"><kbd>?</kbd><span>Toggle keyboard shortcuts</span></div>
           <div class="key-row"><kbd>[</kbd> / <kbd>]</kbd><span>Toggle left / right panels</span></div>
         </div>
       </div>
@@ -614,6 +644,6 @@
     </div>
   </div>
 
-  <script type="module" src="/src/main.ts"></script>
+  <script type="module" src="./src/main.ts"></script>
 </body>
 </html>

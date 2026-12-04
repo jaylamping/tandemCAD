@@ -12,6 +12,11 @@ export type StageTheme = 'dark' | 'light';
 export type Hit = { mesh: THREE.Mesh; part: string; local: THREE.Vector3; normal: THREE.Vector3; world: THREE.Vector3; snapped?: THREE.Vector3 };
 export type SectionInfo = { at: number; span: number } | null;
 export type PinScreenPos = { x: number; y: number; visible: boolean; occluded: boolean };
+export type CadBounds = {
+  min: [number, number, number];
+  max: [number, number, number];
+  size: [number, number, number];
+};
 export type ModelStats = {
   size: [number, number, number];
   tris: number;
@@ -86,8 +91,10 @@ export class Viewer {
   private pivot = new THREE.Group(); // holds the model, rotated so CAD Z-up shows upright
   private explodeBase = new Map<THREE.Object3D, { pos: THREE.Vector3; dirs: Record<ExplodeMode, THREE.Vector3> }>();
   private explodeMode: ExplodeMode = 'radial';
+  private explodeFactor = 0;
   private section = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
   private sectionOn = false;
+  private sectionState: { axis: 'x' | 'y' | 'z'; t: number; flip: boolean } | null = null;
   private sectionPlane: THREE.Group;
   private grid: THREE.GridHelper;
   private stageTheme: StageTheme = 'dark';
@@ -184,10 +191,15 @@ export class Viewer {
 
   resize() {
     const w = this.el.clientWidth, h = this.el.clientHeight;
+    if (w <= 0 || h <= 0) return;
     this.renderer.setSize(w, h);
     this.labels.setSize(w, h);
     this.camera.aspect = w / Math.max(h, 1);
     this.camera.updateProjectionMatrix();
+    this.occDirty = true;
+    // Immediately render so CSS grid panel transitions never show a blank frame
+    this.renderer.render(this.scene, this.camera);
+    this.labels.render(this.scene, this.camera);
   }
 
   private disposeModel() {
@@ -214,12 +226,16 @@ export class Viewer {
     this.selected = null;
   }
 
-  setModel(root: THREE.Group, upAxis: 'y' | 'z', opts?: { preserveCamera?: boolean }) {
+  setModel(root: THREE.Group, upAxis: 'y' | 'z', opts?: { preserveCamera?: boolean }): SectionInfo {
     const preserveCamera = !!opts?.preserveCamera && !!this.model;
     const savedPos = preserveCamera ? this.camera.position.clone() : null;
     const savedTarget = preserveCamera ? this.controls.target.clone() : null;
+    const savedExplode = preserveCamera ? this.explodeFactor : 0;
+    const savedExplodeMode = this.explodeMode;
+    const savedSection = preserveCamera ? this.sectionState : null;
     this.disposeModel();
-    if (!preserveCamera) this.clearMeasure();
+    // Always clear measurements on model swap so anchors never point to disposed meshes
+    this.clearMeasure();
     this.anim = null;
     this.model = root;
     this.pivot.position.set(0, 0, 0);
@@ -230,13 +246,18 @@ export class Viewer {
 
     let i = 0;
     const creased = new Map<THREE.BufferGeometry, THREE.BufferGeometry>();
+    const replacedOriginals = new Set<THREE.BufferGeometry>();
     root.traverse((o) => {
       const m = o as THREE.Mesh;
       if (!m.isMesh) return;
       const modifier = m.userData.kind === 'modifier';
       if (!m.userData.creased) {
         const g = m.geometry;
-        if (!creased.has(g)) creased.set(g, toCreasedNormals(g, THREE.MathUtils.degToRad(30)));
+        if (!creased.has(g)) {
+          const cg = toCreasedNormals(g, THREE.MathUtils.degToRad(30));
+          creased.set(g, cg);
+          if (cg !== g) replacedOriginals.add(g);
+        }
         m.geometry = creased.get(g)!;
         m.userData.creased = true;
       }
@@ -259,6 +280,7 @@ export class Viewer {
       m.userData.part = partPath(m, root);
       this.meshes.push(m);
     });
+    for (const orig of replacedOriginals) orig.dispose();
 
     this.applyFinish();
     if (this.edgesOn) this.buildEdges();
@@ -277,10 +299,16 @@ export class Viewer {
     this.grid.position.set(c.x, 0, c.z);
 
     this.computeExplode();
+    this.explodeFactor = 0;
+    let secInfo: SectionInfo = null;
     if (!preserveCamera) {
       this.setSection(null, 0);
       this.fit(undefined, false);
     } else if (savedPos && savedTarget) {
+      if (savedExplode > 0 && this.explodeBase.size > 0) {
+        this.setExplode(savedExplode, savedExplodeMode);
+      }
+      secInfo = savedSection ? this.setSection(savedSection.axis, savedSection.t, savedSection.flip) : this.setSection(null, 0);
       const r = this.bbox().getSize(new THREE.Vector3()).length() / 2 || 50;
       this.size = r * 2;
       this.grid.scale.setScalar(Math.max(0.6, (r * 3.8) / 400));
@@ -289,30 +317,96 @@ export class Viewer {
       this.controls.update();
     }
     this.measure.markerSize = this.size * 0.005;
+    this.occDirty = true;
+    return secInfo;
   }
 
-  /** Compute live bounding box, triangle count, volume (cm3), and estimated PETG mass (g). */
+  /** Compute exact unshifted bounds in the CAD millimetre frame (handles nested assemblies & InstancedMeshes). */
+  cadBounds(): CadBounds | null {
+    if (!this.model || !this.meshes.length) return null;
+    this.pivot.updateMatrixWorld(true);
+    const offset = this.frameOffset();
+    const toCad = this.measure.toCad;
+    const out = new THREE.Box3();
+    const corner = new THREE.Vector3();
+    const instMat = new THREE.Matrix4();
+    const worldMat = new THREE.Matrix4();
+
+    const expandBoxByMatrix = (localBox: THREE.Box3, mat: THREE.Matrix4) => {
+      for (let i = 0; i < 8; i++) {
+        corner.set(
+          i & 1 ? localBox.max.x : localBox.min.x,
+          i & 2 ? localBox.max.y : localBox.min.y,
+          i & 4 ? localBox.max.z : localBox.min.z,
+        );
+        corner.applyMatrix4(mat).sub(offset).applyQuaternion(toCad);
+        out.expandByPoint(corner);
+      }
+    };
+
+    for (const m of this.meshes) {
+      if (!m.visible || m.userData.kind === 'modifier') continue;
+      m.geometry.computeBoundingBox();
+      const lb = m.geometry.boundingBox;
+      if (!lb) continue;
+      const im = m as THREE.InstancedMesh;
+      if (im.isInstancedMesh) {
+        for (let c = 0; c < im.count; c++) {
+          im.getMatrixAt(c, instMat);
+          worldMat.multiplyMatrices(im.matrixWorld, instMat);
+          expandBoxByMatrix(lb, worldMat);
+        }
+      } else {
+        expandBoxByMatrix(lb, m.matrixWorld);
+      }
+    }
+    if (out.isEmpty()) return null;
+    const sz = out.getSize(new THREE.Vector3());
+    return {
+      min: [out.min.x, out.min.y, out.min.z],
+      max: [out.max.x, out.max.y, out.max.z],
+      size: [sz.x, sz.y, sz.z],
+    };
+  }
+
+  /** Compute exact CAD-frame bounding box, triangle count, volume (cm3), and estimated PETG mass (g). */
   stats(): ModelStats {
     if (!this.model || !this.meshes.length) {
       return { size: [0, 0, 0], tris: 0, bodies: 0, volumeCm3: 0, petgGrams: 0 };
     }
-    const box = this.bbox();
-    const s = box.getSize(new THREE.Vector3());
+    this.pivot.updateMatrixWorld(true);
+    const cb = this.cadBounds();
+    const s = cb ? cb.size : (this.bbox().getSize(new THREE.Vector3()).toArray() as [number, number, number]);
     let tris = 0;
     let volMm3 = 0;
-    const scale = this.model.scale.x || 1;
-    const s3 = scale * scale * scale;
+    let bodies = 0;
+    const instMat = new THREE.Matrix4();
+
     for (const m of this.meshes) {
       if (m.userData.kind === 'modifier') continue;
       const g = m.geometry;
-      tris += (g.index ? g.index.count : g.attributes.position.count) / 3;
-      volMm3 += signedVolumeMm3(g) * s3;
+      const baseTris = (g.index ? g.index.count : g.attributes.position.count) / 3;
+      const baseVol = signedVolumeMm3(g);
+      const worldDet = Math.abs(m.matrixWorld.determinant());
+      const im = m as THREE.InstancedMesh;
+      if (im.isInstancedMesh) {
+        bodies += im.count;
+        tris += baseTris * im.count;
+        for (let c = 0; c < im.count; c++) {
+          im.getMatrixAt(c, instMat);
+          volMm3 += baseVol * worldDet * Math.abs(instMat.determinant());
+        }
+      } else {
+        bodies += 1;
+        tris += baseTris;
+        volMm3 += baseVol * worldDet;
+      }
     }
     const volumeCm3 = volMm3 / 1000;
     return {
-      size: [s.x, s.y, s.z],
+      size: s,
       tris: Math.round(tris),
-      bodies: this.meshes.filter((m) => m.userData.kind !== 'modifier').length,
+      bodies,
       volumeCm3,
       petgGrams: volumeCm3 * 1.27,
     };
@@ -366,7 +460,7 @@ export class Viewer {
     const edgeHex = this.finish === 'black' ? 0xb4becc : 0x1e293b;
     const edgeOp = this.finish === 'black' ? 0.24 : 0.17;
     for (const m of this.meshes) {
-      if (m.userData.kind === 'modifier') continue;
+      if (m.userData.kind === 'modifier' || (m as THREE.InstancedMesh).isInstancedMesh) continue;
       const eg = new THREE.EdgesGeometry(m.geometry, 32);
       const lm = new THREE.LineBasicMaterial({
         color: edgeHex,
@@ -385,17 +479,18 @@ export class Viewer {
   setStageTheme(theme: StageTheme) {
     if (this.stageTheme === theme) return;
     this.stageTheme = theme;
+    this.measure.setStageTheme(theme);
     const wasVis = this.grid.visible;
     const pos = this.grid.position.clone();
     const scale = this.grid.scale.clone();
     this.scene.remove(this.grid);
     this.grid.geometry.dispose();
     (this.grid.material as THREE.Material).dispose();
-    const c1 = theme === 'light' ? 0x9ca6b6 : 0x384152;
-    const c2 = theme === 'light' ? 0xc2cad6 : 0x222936;
+    const c1 = theme === 'light' ? 0x8d99ac : 0x384152;
+    const c2 = theme === 'light' ? 0xb1bccb : 0x222936;
     this.grid = new THREE.GridHelper(400, 40, c1, c2);
     (this.grid.material as THREE.Material).transparent = true;
-    (this.grid.material as THREE.Material).opacity = theme === 'light' ? 0.55 : 0.62;
+    (this.grid.material as THREE.Material).opacity = theme === 'light' ? 0.58 : 0.62;
     this.grid.position.copy(pos);
     this.grid.scale.copy(scale);
     this.grid.visible = wasVis;
@@ -415,6 +510,11 @@ export class Viewer {
     for (const m of this.meshes) {
       if (m.userData.kind === 'modifier') continue;
       (m.material as THREE.MeshStandardMaterial).wireframe = v;
+      for (const ch of m.children) {
+        if (ch.userData.printCheckProxy && (ch as THREE.Mesh).isMesh) {
+          ((ch as THREE.Mesh).material as THREE.MeshStandardMaterial).wireframe = v;
+        }
+      }
     }
   }
 
@@ -446,7 +546,8 @@ export class Viewer {
   }
 
   private flyTo(pos: THREE.Vector3, target: THREE.Vector3, animate = true) {
-    if (!animate) {
+    const reduced = typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!animate || reduced) {
       this.anim = null;
       this.camera.position.copy(pos);
       this.controls.target.copy(target);
@@ -536,14 +637,18 @@ export class Viewer {
   }
 
   setExplode(f: number, mode: ExplodeMode = this.explodeMode) {
+    this.explodeFactor = f;
     this.explodeMode = mode;
     for (const [o, b] of this.explodeBase) o.position.copy(b.pos).addScaledVector(b.dirs[mode], f);
+    this.occDirty = true;
   }
 
   // ---------- section ----------
   setSection(axis: 'x' | 'y' | 'z' | null, t: number, flip = false): SectionInfo {
     this.sectionOn = !!axis;
+    this.sectionState = axis ? { axis, t, flip } : null;
     this.sectionPlane.visible = !!axis;
+    this.occDirty = true;
     if (!axis) { this.section.set(new THREE.Vector3(0, -1, 0), 1e9); return null; }
     const box = this.bbox();
     const dir = new THREE.Vector3(axis === 'x' ? 1 : 0, axis === 'y' ? 1 : 0, axis === 'z' ? 1 : 0).applyQuaternion(this.pivot.quaternion);
@@ -576,9 +681,9 @@ export class Viewer {
   }
 
   // ---------- visibility / selection ----------
-  setVisible(mesh: THREE.Mesh, v: boolean) { mesh.visible = v; }
-  isolate(mesh: THREE.Mesh | null) { for (const m of this.meshes) m.visible = !mesh || m === mesh; }
-  showModifiers(v: boolean) { for (const m of this.meshes) if (m.userData.kind === 'modifier') m.visible = v; }
+  setVisible(mesh: THREE.Mesh, v: boolean) { mesh.visible = v; this.occDirty = true; }
+  isolate(mesh: THREE.Mesh | null) { for (const m of this.meshes) m.visible = !mesh || m === mesh; this.occDirty = true; }
+  showModifiers(v: boolean) { for (const m of this.meshes) if (m.userData.kind === 'modifier') m.visible = v; this.occDirty = true; }
 
   select(mesh: THREE.Mesh | null) {
     if (this.selected) (this.selected.material as THREE.MeshStandardMaterial).emissive.setHex(0x000000);
@@ -642,6 +747,11 @@ export class Viewer {
   private occTmpW = new THREE.Vector3();
   private occTmpN = new THREE.Vector3();
   private occTmpDir = new THREE.Vector3();
+  private occTmpNeg = new THREE.Vector3();
+  private projTmpW = new THREE.Vector3();
+  private projTmpV = new THREE.Vector3();
+  private lastCamElems = new Float64Array(16);
+  private occDirty = true;
 
   clearPins() {
     for (const p of this.pins.values()) {
@@ -649,6 +759,7 @@ export class Viewer {
       p.obj.element.remove();
     }
     this.pins.clear();
+    this.occDirty = true;
   }
 
   addPin(
@@ -669,7 +780,14 @@ export class Viewer {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `pin ${cls}`;
-    btn.innerHTML = `<span class="pin-badge">${label}</span><span class="pin-stem"></span><span class="pin-dot"></span>`;
+    const badge = document.createElement('span');
+    badge.className = 'pin-badge';
+    badge.textContent = label;
+    const stem = document.createElement('span');
+    stem.className = 'pin-stem';
+    const dot = document.createElement('span');
+    dot.className = 'pin-dot';
+    btn.append(badge, stem, dot);
     btn.addEventListener('pointerdown', (e) => e.stopPropagation());
     btn.addEventListener('click', (e) => { e.stopPropagation(); onClick(); });
     anchor.appendChild(btn);
@@ -680,12 +798,32 @@ export class Viewer {
     const nLocal = normal && normal.length === 3 ? new THREE.Vector3(...normal) : undefined;
     if (nLocal && nLocal.lengthSq() > 1e-6) nLocal.normalize();
     this.pins.set(id, { obj, btn, mesh, nLocal, occluded: false });
+    this.occDirty = true;
     return true;
+  }
+
+  private cameraMoved(): boolean {
+    const e = this.camera.matrixWorldInverse.elements;
+    let moved = false;
+    for (let i = 0; i < 16; i++) {
+      if (Math.abs(e[i] - this.lastCamElems[i]) > 1e-5) {
+        this.lastCamElems[i] = e[i];
+        moved = true;
+      }
+    }
+    return moved;
   }
 
   private updatePinOcclusion() {
     if (!this.pins.size) return;
+    if (!this.cameraMoved() && !this.occDirty) return;
+    this.occDirty = false;
+
     const visMeshes = this.meshes.filter((m) => m.visible && m.userData.kind !== 'modifier');
+    const denseTotal = visMeshes.reduce((s, m) => s + ((m.geometry.index ? m.geometry.index.count : m.geometry.attributes.position.count) / 3), 0);
+    // Avoid heavy brute-force raycast on huge (>120k tri) meshes when normal dot-product already tells front vs back cleanly
+    const allowRay = denseTotal <= 120_000;
+
     for (const [id, p] of this.pins) {
       p.obj.getWorldPosition(this.occTmpW);
       this.occTmpDir.subVectors(this.camera.position, this.occTmpW);
@@ -698,9 +836,9 @@ export class Viewer {
         this.occTmpN.copy(p.nLocal).transformDirection(p.mesh.matrixWorld).normalize();
         if (this.occTmpN.dot(this.occTmpDir) < -0.08) occluded = true;
       }
-      // For active/draft/hovered pins, also check real solid occlusion along camera ray so concave walls dim cleanly
-      if (!occluded && (id === 'draft' || p.btn.classList.contains('active') || p.btn.classList.contains('hovered')) && visMeshes.length) {
-        this.occRay.set(this.camera.position, this.occTmpDir.clone().negate());
+      if (!occluded && allowRay && (id === 'draft' || p.btn.classList.contains('active') || p.btn.classList.contains('hovered')) && visMeshes.length) {
+        this.occTmpNeg.copy(this.occTmpDir).negate();
+        this.occRay.set(this.camera.position, this.occTmpNeg);
         this.occRay.far = Math.max(0.1, dist - Math.max(0.8, this.size * 0.008));
         const hits = this.occRay.intersectObjects(visMeshes, false)
           .filter((h) => !this.sectionOn || this.section.distanceToPoint(h.point) >= 0);
@@ -718,16 +856,16 @@ export class Viewer {
     return p ? p.obj.getWorldPosition(new THREE.Vector3()) : null;
   }
 
-  /** Project a 3D pin to viewport-client coordinates (for spatial card bloom + 60fps callout tether). */
+  /** Project a 3D pin to viewport-client coordinates (zero per-frame allocations). */
   pinScreen(id: string): PinScreenPos | null {
     const p = this.pins.get(id);
     if (!p) return null;
-    const w = p.obj.getWorldPosition(new THREE.Vector3());
-    const v = w.clone().project(this.camera);
+    p.obj.getWorldPosition(this.projTmpW);
+    this.projTmpV.copy(this.projTmpW).project(this.camera);
     const rect = this.el.getBoundingClientRect();
-    const x = rect.left + ((v.x + 1) * 0.5) * rect.width;
-    const y = rect.top + ((-v.y + 1) * 0.5) * rect.height;
-    const visible = v.z >= -1 && v.z <= 1;
+    const x = rect.left + ((this.projTmpV.x + 1) * 0.5) * rect.width;
+    const y = rect.top + ((-this.projTmpV.y + 1) * 0.5) * rect.height;
+    const visible = this.projTmpV.z >= -1 && this.projTmpV.z <= 1;
     return { x, y, visible, occluded: p.occluded };
   }
 
@@ -737,6 +875,7 @@ export class Viewer {
       p.btn.classList.toggle('active', on);
       p.obj.element.classList.toggle('pin-front', on || p.btn.classList.contains('hovered') || k === 'draft');
     }
+    this.occDirty = true;
   }
 
   hoverPin(id: string | null) {
@@ -745,10 +884,34 @@ export class Viewer {
       p.btn.classList.toggle('hovered', on);
       p.obj.element.classList.toggle('pin-front', on || p.btn.classList.contains('active') || k === 'draft');
     }
+    this.occDirty = true;
   }
 
+  /** Export a studio PNG with the active light/dark radial stage gradient composited behind the 3D render. */
   screenshot(): string {
     this.renderer.render(this.scene, this.camera);
-    return this.renderer.domElement.toDataURL('image/png');
+    const src = this.renderer.domElement;
+    const out = document.createElement('canvas');
+    out.width = src.width;
+    out.height = src.height;
+    const ctx = out.getContext('2d');
+    if (!ctx) return src.toDataURL('image/png');
+    const cx = out.width * 0.5;
+    const cy = out.height * 0.44;
+    const r = Math.hypot(out.width, out.height) * 0.58;
+    const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+    if (this.stageTheme === 'light') {
+      grad.addColorStop(0, '#eaedf3');
+      grad.addColorStop(0.64, '#d4dbe5');
+      grad.addColorStop(1, '#c2cad6');
+    } else {
+      grad.addColorStop(0, '#2a3140');
+      grad.addColorStop(0.60, '#1c212c');
+      grad.addColorStop(1, '#12161f');
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, out.width, out.height);
+    ctx.drawImage(src, 0, 0);
+    return out.toDataURL('image/png');
   }
 }

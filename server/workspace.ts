@@ -11,7 +11,10 @@
 // Optional bearer auth: set TANDEMCAD_API_TOKEN=<secret> to require `Authorization: Bearer <secret>`.
 import type { Plugin, Connect } from 'vite';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import { constants as fsConstants, createReadStream, existsSync, lstatSync, readFileSync, realpathSync, watch as fsWatch, type FSWatcher } from 'node:fs';
 import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
@@ -75,6 +78,7 @@ function assertNoSymlinkComponents(realRoot: string, relSegments: string[]): voi
 
 /** Validate a relative workspace model path and return { rel, abs } strictly contained in root. */
 export function resolveSafeModelPath(root: string, rawRel: string): { rel: string; abs: string } {
+  if (!root || !root.trim()) throw new HttpError(400, 'workspace root is not configured');
   const realRoot = existsSync(root) ? realpathSync(root) : resolve(root);
   const cleaned = (rawRel || '').trim().replace(/\\/g, '/');
   if (!cleaned || cleaned.includes('\0') || cleaned.startsWith('/') || /^[A-Za-z]:/.test(cleaned)) {
@@ -301,38 +305,84 @@ async function scanWorkspaceModels(realRoot: string): Promise<WorkspaceModel[]> 
 }
 
 function matchWorkspaceEndpoint(pathname: string): '' | 'root' | 'file' | 'review' | 'events' | 'context' | 'handoff' {
-  const idx = pathname.indexOf('/api/workspace');
-  if (idx === -1) return '';
-  const suffix = pathname.slice(idx);
-  if (suffix === '/api/workspace') return 'root';
-  if (suffix === '/api/workspace/file') return 'file';
-  if (suffix === '/api/workspace/review') return 'review';
-  if (suffix === '/api/workspace/events') return 'events';
-  if (suffix === '/api/workspace/context') return 'context';
-  if (suffix === '/api/workspace/handoff') return 'handoff';
-  return '';
+  const m = pathname.match(/(?:^|\/)api\/workspace(?:\/(file|review|events|context|handoff))?$/);
+  if (!m) return '';
+  return (m[1] as 'file' | 'review' | 'events' | 'context' | 'handoff' | undefined) ?? 'root';
 }
 
 const SOURCE_EXTS = new Set(['.py', '.scad', '.ts', '.js', '.fcstd', '.f3d', '.sldprt', '.sldasm', '.md']);
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAX_SSE_CLIENTS = 32;
 
-function readGitSnapshot(realRoot: string) {
-  const run = (args: string[]): string => {
+type GitSnapshot = {
+  branch: string;
+  head: string;
+  recentCommits: string[];
+  dirtyFiles: string[];
+  codeDiff: string;
+};
+
+async function readGitSnapshotAsync(realRoot: string): Promise<GitSnapshot | null> {
+  const run = async (args: string[]): Promise<string> => {
     try {
-      return execFileSync('git', args, { cwd: realRoot, encoding: 'utf-8', timeout: 2500, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      const { stdout } = await execFileAsync('git', args, {
+        cwd: realRoot,
+        encoding: 'utf-8',
+        timeout: 2500,
+        maxBuffer: 512 * 1024,
+      });
+      return stdout.trim();
     } catch {
       return '';
     }
   };
-  const branch = run(['rev-parse', '--abbrev-ref', 'HEAD']);
+  const branch = await run(['rev-parse', '--abbrev-ref', 'HEAD']);
   if (!branch) return null;
-  const head = run(['log', '-1', '--format=%h %s']);
-  const recentRaw = run(['log', '-5', '--oneline']);
-  const statusRaw = run(['status', '--short']);
+  const [head, recentRaw, statusRaw, rawDiff] = await Promise.all([
+    run(['log', '-1', '--format=%h %s']),
+    run(['log', '-5', '--oneline']),
+    run(['status', '--short']),
+    run(['diff', '--unified=1', '--', '*.py', '*.scad', '*.ts', '*.js', '*.yaml', '*.yml', '*.toml']),
+  ]);
   const recentCommits = recentRaw ? recentRaw.split('\n').filter(Boolean) : [];
   const dirtyFiles = statusRaw ? statusRaw.split('\n').filter(Boolean).slice(0, 25) : [];
-  const rawDiff = run(['diff', '--unified=1', '--', '*.py', '*.scad', '*.ts', '*.js', '*.yaml', '*.yml', '*.toml']);
   const codeDiff = rawDiff ? rawDiff.slice(0, 1800) + (rawDiff.length > 1800 ? '\n…(truncated)' : '') : '';
   return { branch, head, recentCommits, dirtyFiles, codeDiff };
+}
+
+function sanitizeJournalEntry(raw: any) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 64) : randomBytes(4).toString('hex');
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim().slice(0, 40) : 'Agent';
+  const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim().slice(0, 200) : '';
+  const summary = typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 400) : '';
+  const tools = Array.isArray(raw.tools)
+    ? raw.tools.filter((t: unknown): t is string => typeof t === 'string' && t.trim().length > 0).slice(0, 8).map((t) => t.trim().slice(0, 80))
+    : [];
+  const at = typeof raw.at === 'string' && !Number.isNaN(Date.parse(raw.at)) ? raw.at : new Date().toISOString();
+  const rev = typeof raw.rev === 'string' ? raw.rev.trim().slice(0, 64) : undefined;
+  if (!prompt && !summary) return null;
+  return { id, provider, prompt, summary, tools, at, ...(rev ? { rev } : {}) };
+}
+
+async function atomicWriteWithin(realRoot: string, allowedPrefix: string, relSegs: string[], absTarget: string, data: string | Buffer): Promise<void> {
+  assertNoSymlinkComponents(realRoot, relSegs);
+  const parentDir = dirname(absTarget);
+  // Create parent directories segment-by-segment checking symlinks at each existing step
+  await mkdir(parentDir, { recursive: true });
+  assertNoSymlinkComponents(realRoot, relSegs);
+  const realParent = realpathSync(parentDir);
+  if (!realParent.startsWith(allowedPrefix) && realParent + sep !== allowedPrefix) {
+    throw new HttpError(403, 'write target parent escapes allowed directory');
+  }
+  const tmp = `${absTarget}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmp, data, { flag: 'wx' });
+    await rename(tmp, absTarget);
+  } catch (err) {
+    await unlink(tmp).catch(() => {});
+    throw err;
+  }
 }
 
 async function discoverRelatedSources(realRoot: string, modelRel: string): Promise<string[]> {
@@ -395,6 +445,7 @@ async function discoverRelatedSources(realRoot: string, modelRel: string): Promi
 }
 
 function handoffFilePath(realRoot: string, safeRel: string): string {
+  if (!realRoot || !realRoot.trim()) throw new HttpError(400, 'workspace root is not configured');
   const segs = ['.tandemcad', 'handoff', ...safeRel.split('/')];
   segs[segs.length - 1] = `${segs[segs.length - 1]}.json`;
   assertNoSymlinkComponents(realRoot, segs);
@@ -420,11 +471,29 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
   let watcher: FSWatcher | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  let gitCache: { ts: number; data: GitSnapshot | null } | null = null;
+
+  async function cachedGitSnapshot(): Promise<GitSnapshot | null> {
+    if (gitCache && Date.now() - gitCache.ts < 5000) return gitCache.data;
+    const data = await readGitSnapshotAsync(realRoot);
+    gitCache = { ts: Date.now(), data };
+    return data;
+  }
 
   function broadcastEvent(event: string, data: Record<string, unknown>) {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const c of sseClients) {
-      try { c.write(payload); } catch { sseClients.delete(c); }
+      if (c.writableEnded || c.destroyed) { sseClients.delete(c); continue; }
+      try {
+        const ok = c.write(payload);
+        // Drop severely stalled clients so slow phones cannot grow Node memory unbounded
+        if (!ok && c.writableLength > 256 * 1024) {
+          c.end();
+          sseClients.delete(c);
+        }
+      } catch {
+        sseClients.delete(c);
+      }
     }
   }
 
@@ -435,6 +504,7 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
         if (!rawName) return;
         const rel = String(rawName).replace(/\\/g, '/').replace(/^\/+/, '');
         if (!rel || rel.endsWith('.tmp') || rel.endsWith('.lock') || rel.endsWith('.lock.reclaim')) return;
+        gitCache = null; // invalidate short-lived git snapshot on any workspace change
         const segs = rel.split('/');
         if (segs[0] === '.tandemcad' && segs[1] === 'reviews' && rel.endsWith('.json')) {
           const modelRel = rel.slice('.tandemcad/reviews/'.length, -'.json'.length);
@@ -517,106 +587,6 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
     };
 
     if (!realRoot) {
-      if (ep === 'events' && req.method === 'GET') {
-        res.statusCode = 200;
-        res.setHeader('content-type', 'text/event-stream; charset=utf-8');
-        res.setHeader('cache-control', 'no-cache, no-transform');
-        res.setHeader('connection', 'keep-alive');
-        res.setHeader('x-accel-buffering', 'no');
-        res.write(`event: ready\ndata: ${JSON.stringify({ rootName: basename(realRoot), ts: Date.now() })}\n\n`);
-        sseClients.add(res);
-        startWatcher();
-        req.on('close', () => {
-          sseClients.delete(res);
-          stopWatcherIfIdle();
-        });
-        return;
-      }
-
-      if (ep === 'context' && req.method === 'GET') {
-        const rawPath = url.searchParams.get('path') || '';
-        let safeRel = '';
-        if (rawPath) safeRel = resolveSafeModelPath(realRoot, rawPath).rel;
-        const git = readGitSnapshot(realRoot);
-        const relatedSources = safeRel ? await discoverRelatedSources(realRoot, safeRel) : [];
-        let handoff: { constraints: string[]; journal: Array<{ id: string; provider: string; prompt: string; summary: string; tools: string[]; at: string; rev?: string }> } = {
-          constraints: [],
-          journal: [],
-        };
-        if (safeRel) {
-          const hpath = handoffFilePath(realRoot, safeRel);
-          if (existsSync(hpath)) {
-            try {
-              const parsed = JSON.parse(await readFile(hpath, 'utf-8'));
-              if (Array.isArray(parsed?.constraints)) handoff.constraints = parsed.constraints.filter((x: unknown) => typeof x === 'string');
-              if (Array.isArray(parsed?.journal)) handoff.journal = parsed.journal.slice(-20);
-            } catch { /* ignore corrupt handoff */ }
-          }
-        }
-        sendJson(200, {
-          rootName: basename(realRoot),
-          modelPath: safeRel || null,
-          git,
-          relatedSources,
-          handoff,
-        });
-        return;
-      }
-
-      if (ep === 'handoff' && req.method === 'PUT') {
-        const { rel } = resolveSafeModelPath(realRoot, url.searchParams.get('path') || '');
-        const rawBody = await readBodyLimited(req, 8 * 1024 * 1024);
-        let payload: any;
-        try { payload = JSON.parse(rawBody.toString('utf-8')); }
-        catch { throw new HttpError(400, 'invalid JSON body'); }
-
-        const tandemDir = join(realRoot, '.tandemcad');
-        const handoffDir = join(tandemDir, 'handoff');
-        await mkdir(handoffDir, { recursive: true });
-        assertNoSymlinkComponents(realRoot, ['.tandemcad', '.gitignore']);
-        try { await writeFile(join(tandemDir, '.gitignore'), '*\n', { encoding: 'utf-8', flag: 'wx' }); }
-        catch (e: any) { if (e?.code !== 'EEXIST') throw e; }
-
-        const hpath = handoffFilePath(realRoot, rel);
-        await mkdir(dirname(hpath), { recursive: true });
-        const state = {
-          schema: 1,
-          file: rel,
-          updated: new Date().toISOString(),
-          constraints: Array.isArray(payload.constraints)
-            ? payload.constraints.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 40)
-            : [],
-          journal: Array.isArray(payload.journal) ? payload.journal.slice(-24) : [],
-        };
-        await writeFile(hpath, JSON.stringify(state, null, 2) + '\n', 'utf-8');
-
-        let writtenMarkdown: string | null = null;
-        if (typeof payload.markdown === 'string' && payload.markdown.trim()) {
-          assertNoSymlinkComponents(realRoot, ['.tandemcad', 'handoff', 'HANDOFF.md']);
-          await writeFile(join(handoffDir, 'HANDOFF.md'), payload.markdown.trimEnd() + '\n', 'utf-8');
-          writtenMarkdown = '.tandemcad/handoff/HANDOFF.md';
-        }
-
-        let writtenSnapshot: string | null = null;
-        if (typeof payload.snapshotDataUrl === 'string' && payload.snapshotDataUrl.startsWith('data:image/png;base64,')) {
-          const b64 = payload.snapshotDataUrl.slice('data:image/png;base64,'.length);
-          const png = Buffer.from(b64, 'base64');
-          if (png.length > 0 && png.length <= 6 * 1024 * 1024) {
-            assertNoSymlinkComponents(realRoot, ['.tandemcad', 'handoff', 'view.png']);
-            await writeFile(join(handoffDir, 'view.png'), png);
-            writtenSnapshot = '.tandemcad/handoff/view.png';
-          }
-        }
-
-        sendJson(200, {
-          ok: true,
-          handoffPath: `.tandemcad/handoff/${rel}.json`,
-          markdownPath: writtenMarkdown,
-          snapshotPath: writtenSnapshot,
-        });
-        return;
-      }
-
       if (ep === 'root' && req.method === 'GET') {
         sendJson(200, { enabled: false, models: [] });
         return;
@@ -632,6 +602,9 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
 
     try {
       if (ep === 'events' && req.method === 'GET') {
+        if (sseClients.size >= MAX_SSE_CLIENTS) {
+          throw new HttpError(503, 'too many concurrent live-watch clients');
+        }
         res.statusCode = 200;
         res.setHeader('content-type', 'text/event-stream; charset=utf-8');
         res.setHeader('cache-control', 'no-cache, no-transform');
@@ -651,8 +624,10 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
         const rawPath = url.searchParams.get('path') || '';
         let safeRel = '';
         if (rawPath) safeRel = resolveSafeModelPath(realRoot, rawPath).rel;
-        const git = readGitSnapshot(realRoot);
-        const relatedSources = safeRel ? await discoverRelatedSources(realRoot, safeRel) : [];
+        const [git, relatedSources] = await Promise.all([
+          cachedGitSnapshot(),
+          safeRel ? discoverRelatedSources(realRoot, safeRel) : Promise.resolve([]),
+        ]);
         let handoff: { constraints: string[]; journal: Array<{ id: string; provider: string; prompt: string; summary: string; tools: string[]; at: string; rev?: string }> } = {
           constraints: [],
           journal: [],
@@ -662,8 +637,12 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
           if (existsSync(hpath)) {
             try {
               const parsed = JSON.parse(await readFile(hpath, 'utf-8'));
-              if (Array.isArray(parsed?.constraints)) handoff.constraints = parsed.constraints.filter((x: unknown) => typeof x === 'string');
-              if (Array.isArray(parsed?.journal)) handoff.journal = parsed.journal.slice(-20);
+              if (Array.isArray(parsed?.constraints)) {
+                handoff.constraints = parsed.constraints.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 40);
+              }
+              if (Array.isArray(parsed?.journal)) {
+                handoff.journal = parsed.journal.map(sanitizeJournalEntry).filter((x: any): x is NonNullable<typeof x> => !!x).slice(-20);
+              }
             } catch { /* ignore corrupt handoff */ }
           }
         }
@@ -684,30 +663,53 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
         try { payload = JSON.parse(rawBody.toString('utf-8')); }
         catch { throw new HttpError(400, 'invalid JSON body'); }
 
+        // Check symlinks BEFORE creating any directory under .tandemcad/handoff
+        assertNoSymlinkComponents(realRoot, ['.tandemcad']);
         const tandemDir = join(realRoot, '.tandemcad');
-        const handoffDir = join(tandemDir, 'handoff');
-        await mkdir(handoffDir, { recursive: true });
+        await mkdir(tandemDir, { recursive: true });
         assertNoSymlinkComponents(realRoot, ['.tandemcad', '.gitignore']);
         try { await writeFile(join(tandemDir, '.gitignore'), '*\n', { encoding: 'utf-8', flag: 'wx' }); }
         catch (e: any) { if (e?.code !== 'EEXIST') throw e; }
 
+        assertNoSymlinkComponents(realRoot, ['.tandemcad', 'handoff']);
+        const handoffDir = join(tandemDir, 'handoff');
+        await mkdir(handoffDir, { recursive: true });
+        const realHandoffPrefix = realpathSync(handoffDir) + sep;
+        const rootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+        if (!realHandoffPrefix.startsWith(rootPrefix)) {
+          throw new HttpError(403, 'handoff directory escapes workspace root');
+        }
+
         const hpath = handoffFilePath(realRoot, rel);
-        await mkdir(dirname(hpath), { recursive: true });
+        const relSegs = ['.tandemcad', 'handoff', ...rel.split('/')];
+        relSegs[relSegs.length - 1] = `${relSegs[relSegs.length - 1]}.json`;
+
         const state = {
           schema: 1,
           file: rel,
           updated: new Date().toISOString(),
           constraints: Array.isArray(payload.constraints)
-            ? payload.constraints.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 40)
+            ? payload.constraints
+                .filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+                .map((x: string) => x.trim().slice(0, 200))
+                .slice(0, 40)
             : [],
-          journal: Array.isArray(payload.journal) ? payload.journal.slice(-24) : [],
+          journal: Array.isArray(payload.journal)
+            ? payload.journal.map(sanitizeJournalEntry).filter((x: any): x is NonNullable<typeof x> => !!x).slice(-24)
+            : [],
         };
-        await writeFile(hpath, JSON.stringify(state, null, 2) + '\n', 'utf-8');
+        await atomicWriteWithin(realRoot, realHandoffPrefix, relSegs, hpath, JSON.stringify(state, null, 2) + '\n');
 
         let writtenMarkdown: string | null = null;
         if (typeof payload.markdown === 'string' && payload.markdown.trim()) {
-          assertNoSymlinkComponents(realRoot, ['.tandemcad', 'handoff', 'HANDOFF.md']);
-          await writeFile(join(handoffDir, 'HANDOFF.md'), payload.markdown.trimEnd() + '\n', 'utf-8');
+          const mdText = payload.markdown.trimEnd().slice(0, 256 * 1024) + '\n';
+          await atomicWriteWithin(
+            realRoot,
+            realHandoffPrefix,
+            ['.tandemcad', 'handoff', 'HANDOFF.md'],
+            join(handoffDir, 'HANDOFF.md'),
+            mdText,
+          );
           writtenMarkdown = '.tandemcad/handoff/HANDOFF.md';
         }
 
@@ -715,9 +717,14 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
         if (typeof payload.snapshotDataUrl === 'string' && payload.snapshotDataUrl.startsWith('data:image/png;base64,')) {
           const b64 = payload.snapshotDataUrl.slice('data:image/png;base64,'.length);
           const png = Buffer.from(b64, 'base64');
-          if (png.length > 0 && png.length <= 6 * 1024 * 1024) {
-            assertNoSymlinkComponents(realRoot, ['.tandemcad', 'handoff', 'view.png']);
-            await writeFile(join(handoffDir, 'view.png'), png);
+          if (png.length >= 8 && png.length <= 6 * 1024 * 1024 && png.subarray(0, 8).equals(PNG_MAGIC)) {
+            await atomicWriteWithin(
+              realRoot,
+              realHandoffPrefix,
+              ['.tandemcad', 'handoff', 'view.png'],
+              join(handoffDir, 'view.png'),
+              png,
+            );
             writtenSnapshot = '.tandemcad/handoff/view.png';
           }
         }
