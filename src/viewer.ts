@@ -8,8 +8,10 @@ import { MeasureTool } from './measure';
 export type Mode = 'select' | 'pin' | 'measure';
 export type ExplodeMode = 'radial' | 'x' | 'y' | 'z';
 export type Finish = 'white' | 'black' | 'clay' | 'palette';
+export type StageTheme = 'dark' | 'light';
 export type Hit = { mesh: THREE.Mesh; part: string; local: THREE.Vector3; normal: THREE.Vector3; world: THREE.Vector3; snapped?: THREE.Vector3 };
 export type SectionInfo = { at: number; span: number } | null;
+export type PinScreenPos = { x: number; y: number; visible: boolean; occluded: boolean };
 export type ModelStats = {
   size: [number, number, number];
   tris: number;
@@ -18,12 +20,12 @@ export type ModelStats = {
   petgGrams: number;
 };
 
-const PALETTE = [0xe4e4de, 0x4fb3bf, 0xf08c3a, 0x9b7fd1, 0x7fbf6a, 0xd9b44a, 0x5d8fd8, 0xd66a7e];
+const PALETTE = [0xcfd5dd, 0x5aaeb8, 0xdc8c4a, 0x957ec7, 0x7cb36c, 0xcfae55, 0x628fce, 0xcc6e80];
 
-const FINISH_SPEC: Record<Exclude<Finish, 'palette'>, { color: number; roughness: number; metalness: number }> = {
-  white: { color: 0xe8e7e2, roughness: 0.46, metalness: 0.04 },
-  black: { color: 0x31353c, roughness: 0.42, metalness: 0.10 },
-  clay:  { color: 0xb7bcc5, roughness: 0.68, metalness: 0.02 },
+const FINISH_SPEC: Record<Exclude<Finish, 'palette'>, { color: number; roughness: number; metalness: number; env: number }> = {
+  white: { color: 0xc9cfd8, roughness: 0.62, metalness: 0.02, env: 0.44 },
+  black: { color: 0x3e4551, roughness: 0.48, metalness: 0.09, env: 0.58 },
+  clay:  { color: 0x9fa7b4, roughness: 0.72, metalness: 0.03, env: 0.36 },
 };
 
 export function partPath(o: THREE.Object3D, root: THREE.Object3D): string {
@@ -77,6 +79,8 @@ export class Viewer {
   onMeasure: (text: string | null) => void = () => {};
   /** Fired whenever turntable toggles (including auto-pause when the user grabs OrbitControls). */
   onTurntableChange: (active: boolean) => void = () => {};
+  /** Fired every animation frame after render so HUD tethers stay locked at 60fps. */
+  onFrame: () => void = () => {};
   measure = new MeasureTool();
 
   private pivot = new THREE.Group(); // holds the model, rotated so CAD Z-up shows upright
@@ -86,8 +90,9 @@ export class Viewer {
   private sectionOn = false;
   private sectionPlane: THREE.Group;
   private grid: THREE.GridHelper;
+  private stageTheme: StageTheme = 'dark';
   private edgeLines: THREE.LineSegments[] = [];
-  private edgesOn = false;
+  private edgesOn = true;
   private wireframeOn = false;
   private finish: Finish = 'white';
   private turntableOn = false;
@@ -109,7 +114,7 @@ export class Viewer {
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     this.renderer.localClippingEnabled = true;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.02;
+    this.renderer.toneMappingExposure = 0.90;
     el.appendChild(this.renderer.domElement);
 
     this.labels = new CSS2DRenderer();
@@ -123,14 +128,14 @@ export class Viewer {
     this.scene.environment = pm.fromScene(new RoomEnvironment(), 0.04).texture;
     pm.dispose();
 
-    // 3-point industrial-design studio lighting (warm key, cool fill, crisp rim)
-    const key = new THREE.DirectionalLight(0xfffaf0, 1.35);
-    key.position.set(1.4, 2.2, 1.6);
-    const fill = new THREE.DirectionalLight(0xdbeafe, 0.55);
-    fill.position.set(-1.8, 0.9, -0.8);
-    const rim = new THREE.DirectionalLight(0xfef3c7, 0.45);
-    rim.position.set(0.3, -1.2, -1.8);
-    const hemi = new THREE.HemisphereLight(0xf8fafc, 0x1e293b, 0.52);
+    // Calibrated softbox industrial-design studio lighting (prevents white blowout on fillets & countersinks)
+    const key = new THREE.DirectionalLight(0xfff9f0, 0.88);
+    key.position.set(1.5, 2.3, 1.7);
+    const fill = new THREE.DirectionalLight(0xcfe2ff, 0.44);
+    fill.position.set(-1.9, 0.85, -0.7);
+    const rim = new THREE.DirectionalLight(0xfde8c8, 0.36);
+    rim.position.set(0.35, -1.1, -1.9);
+    const hemi = new THREE.HemisphereLight(0xeef4fb, 0x263142, 0.42);
     this.scene.add(key, fill, rim, hemi);
 
     this.camera = new THREE.PerspectiveCamera(38, 1, 0.1, 10000);
@@ -170,8 +175,10 @@ export class Viewer {
       }
       this.controls.update();
       this.measure.update();
+      this.updatePinOcclusion();
       this.renderer.render(this.scene, this.camera);
       this.labels.render(this.scene, this.camera);
+      this.onFrame();
     });
   }
 
@@ -207,9 +214,12 @@ export class Viewer {
     this.selected = null;
   }
 
-  setModel(root: THREE.Group, upAxis: 'y' | 'z') {
+  setModel(root: THREE.Group, upAxis: 'y' | 'z', opts?: { preserveCamera?: boolean }) {
+    const preserveCamera = !!opts?.preserveCamera && !!this.model;
+    const savedPos = preserveCamera ? this.camera.position.clone() : null;
+    const savedTarget = preserveCamera ? this.controls.target.clone() : null;
     this.disposeModel();
-    this.clearMeasure();
+    if (!preserveCamera) this.clearMeasure();
     this.anim = null;
     this.model = root;
     this.pivot.position.set(0, 0, 0);
@@ -234,8 +244,9 @@ export class Viewer {
       m.userData.paletteColor = palColor;
       m.material = new THREE.MeshStandardMaterial({
         color: palColor,
-        metalness: 0.05,
-        roughness: 0.48,
+        metalness: 0.03,
+        roughness: 0.60,
+        envMapIntensity: 0.45,
         side: THREE.DoubleSide,
         transparent: modifier,
         opacity: modifier ? 0.25 : 1,
@@ -249,7 +260,6 @@ export class Viewer {
       this.meshes.push(m);
     });
 
-    // Apply current finish (auto-use palette for multi-body assemblies if finish is palette, otherwise apply finish)
     this.applyFinish();
     if (this.edgesOn) this.buildEdges();
 
@@ -267,8 +277,17 @@ export class Viewer {
     this.grid.position.set(c.x, 0, c.z);
 
     this.computeExplode();
-    this.setSection(null, 0);
-    this.fit(undefined, false);
+    if (!preserveCamera) {
+      this.setSection(null, 0);
+      this.fit(undefined, false);
+    } else if (savedPos && savedTarget) {
+      const r = this.bbox().getSize(new THREE.Vector3()).length() / 2 || 50;
+      this.size = r * 2;
+      this.grid.scale.setScalar(Math.max(0.6, (r * 3.8) / 400));
+      this.camera.position.copy(savedPos);
+      this.controls.target.copy(savedTarget);
+      this.controls.update();
+    }
     this.measure.markerSize = this.size * 0.005;
   }
 
@@ -313,21 +332,23 @@ export class Viewer {
       let baseHex: number;
       if (this.finish === 'palette') {
         baseHex = m.userData.paletteColor as number;
-        mat.roughness = 0.50;
-        mat.metalness = 0.05;
+        mat.roughness = 0.58;
+        mat.metalness = 0.03;
+        mat.envMapIntensity = 0.45;
       } else {
         const spec = FINISH_SPEC[this.finish];
         baseHex = spec.color;
         mat.roughness = spec.roughness;
         mat.metalness = spec.metalness;
+        mat.envMapIntensity = spec.env;
       }
       m.userData.baseColor = baseHex;
       if (!mat.vertexColors) mat.color.setHex(baseHex);
       mat.needsUpdate = true;
     }
-    // Re-tint crease edges so they contrast cleanly against both white and black PETG
-    const edgeHex = this.finish === 'black' ? 0x9ca3af : 0x111827;
-    const edgeOp = this.finish === 'black' ? 0.24 : 0.22;
+    // Crisp, calm crease edge lines so every hole, chamfer, and pocket reads effortlessly
+    const edgeHex = this.finish === 'black' ? 0xb4becc : 0x1e293b;
+    const edgeOp = this.finish === 'black' ? 0.24 : 0.17;
     for (const l of this.edgeLines) {
       const lm = l.material as THREE.LineBasicMaterial;
       lm.color.setHex(edgeHex);
@@ -342,8 +363,8 @@ export class Viewer {
       (l.material as THREE.Material).dispose();
     }
     this.edgeLines = [];
-    const edgeHex = this.finish === 'black' ? 0x9ca3af : 0x111827;
-    const edgeOp = this.finish === 'black' ? 0.24 : 0.22;
+    const edgeHex = this.finish === 'black' ? 0xb4becc : 0x1e293b;
+    const edgeOp = this.finish === 'black' ? 0.24 : 0.17;
     for (const m of this.meshes) {
       if (m.userData.kind === 'modifier') continue;
       const eg = new THREE.EdgesGeometry(m.geometry, 32);
@@ -360,6 +381,28 @@ export class Viewer {
       this.edgeLines.push(segs);
     }
   }
+
+  setStageTheme(theme: StageTheme) {
+    if (this.stageTheme === theme) return;
+    this.stageTheme = theme;
+    const wasVis = this.grid.visible;
+    const pos = this.grid.position.clone();
+    const scale = this.grid.scale.clone();
+    this.scene.remove(this.grid);
+    this.grid.geometry.dispose();
+    (this.grid.material as THREE.Material).dispose();
+    const c1 = theme === 'light' ? 0x9ca6b6 : 0x384152;
+    const c2 = theme === 'light' ? 0xc2cad6 : 0x222936;
+    this.grid = new THREE.GridHelper(400, 40, c1, c2);
+    (this.grid.material as THREE.Material).transparent = true;
+    (this.grid.material as THREE.Material).opacity = theme === 'light' ? 0.55 : 0.62;
+    this.grid.position.copy(pos);
+    this.grid.scale.copy(scale);
+    this.grid.visible = wasVis;
+    this.scene.add(this.grid);
+  }
+  getStageTheme(): StageTheme { return this.stageTheme; }
+  isEdgesVisible() { return this.edgesOn; }
 
   setEdgesVisible(v: boolean) {
     this.edgesOn = v;
@@ -594,7 +637,11 @@ export class Viewer {
   clearMeasure() { this.measure.clear(); }
 
   // ---------- pins (wrapper anchor pattern: CSS2DRenderer owns .pin-anchor transform, child .pin never fights it!) ----------
-  private pins = new Map<string, { obj: CSS2DObject; btn: HTMLButtonElement }>();
+  private pins = new Map<string, { obj: CSS2DObject; btn: HTMLButtonElement; mesh: THREE.Mesh; nLocal?: THREE.Vector3; occluded: boolean }>();
+  private occRay = new THREE.Raycaster();
+  private occTmpW = new THREE.Vector3();
+  private occTmpN = new THREE.Vector3();
+  private occTmpDir = new THREE.Vector3();
 
   clearPins() {
     for (const p of this.pins.values()) {
@@ -604,7 +651,15 @@ export class Viewer {
     this.pins.clear();
   }
 
-  addPin(id: string, label: string, part: string, local: [number, number, number], cls: string, onClick: () => void): boolean {
+  addPin(
+    id: string,
+    label: string,
+    part: string,
+    local: [number, number, number],
+    cls: string,
+    onClick: () => void,
+    normal?: [number, number, number],
+  ): boolean {
     const mesh = this.meshes.find((m) => m.userData.part === part);
     if (!mesh) return false;
     // Neutral wrapper owned 100% by CSS2DRenderer's inline transform — never styled with CSS transform/animation
@@ -622,13 +677,58 @@ export class Viewer {
     const obj = new CSS2DObject(anchor);
     obj.position.set(...local);
     mesh.add(obj);
-    this.pins.set(id, { obj, btn });
+    const nLocal = normal && normal.length === 3 ? new THREE.Vector3(...normal) : undefined;
+    if (nLocal && nLocal.lengthSq() > 1e-6) nLocal.normalize();
+    this.pins.set(id, { obj, btn, mesh, nLocal, occluded: false });
     return true;
+  }
+
+  private updatePinOcclusion() {
+    if (!this.pins.size) return;
+    const visMeshes = this.meshes.filter((m) => m.visible && m.userData.kind !== 'modifier');
+    for (const [id, p] of this.pins) {
+      p.obj.getWorldPosition(this.occTmpW);
+      this.occTmpDir.subVectors(this.camera.position, this.occTmpW);
+      const dist = this.occTmpDir.length();
+      if (dist < 1e-4) continue;
+      this.occTmpDir.divideScalar(dist);
+
+      let occluded = false;
+      if (p.nLocal) {
+        this.occTmpN.copy(p.nLocal).transformDirection(p.mesh.matrixWorld).normalize();
+        if (this.occTmpN.dot(this.occTmpDir) < -0.08) occluded = true;
+      }
+      // For active/draft/hovered pins, also check real solid occlusion along camera ray so concave walls dim cleanly
+      if (!occluded && (id === 'draft' || p.btn.classList.contains('active') || p.btn.classList.contains('hovered')) && visMeshes.length) {
+        this.occRay.set(this.camera.position, this.occTmpDir.clone().negate());
+        this.occRay.far = Math.max(0.1, dist - Math.max(0.8, this.size * 0.008));
+        const hits = this.occRay.intersectObjects(visMeshes, false)
+          .filter((h) => !this.sectionOn || this.section.distanceToPoint(h.point) >= 0);
+        if (hits.length > 0) occluded = true;
+      }
+      if (p.occluded !== occluded) {
+        p.occluded = occluded;
+        p.btn.classList.toggle('occluded', occluded);
+      }
+    }
   }
 
   pinWorld(id: string): THREE.Vector3 | null {
     const p = this.pins.get(id);
     return p ? p.obj.getWorldPosition(new THREE.Vector3()) : null;
+  }
+
+  /** Project a 3D pin to viewport-client coordinates (for spatial card bloom + 60fps callout tether). */
+  pinScreen(id: string): PinScreenPos | null {
+    const p = this.pins.get(id);
+    if (!p) return null;
+    const w = p.obj.getWorldPosition(new THREE.Vector3());
+    const v = w.clone().project(this.camera);
+    const rect = this.el.getBoundingClientRect();
+    const x = rect.left + ((v.x + 1) * 0.5) * rect.width;
+    const y = rect.top + ((-v.y + 1) * 0.5) * rect.height;
+    const visible = v.z >= -1 && v.z <= 1;
+    return { x, y, visible, occluded: p.occluded };
   }
 
   highlightPin(id: string | null) {

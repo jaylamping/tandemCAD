@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { Viewer, type Hit, type Mode, type ExplodeMode, type Finish } from './viewer';
 import { loadModel, sha256, setNativeStepConverter } from './loaders';
+import { initStudioTooltips } from './tooltips';
 import * as desktop from './desktop';
 import { PrintChecks, CancelledError, thresholds, legend, type Check } from './checks';
 import {
@@ -88,9 +89,14 @@ let current: {
   ext: string;
   entry?: ModelEntry;
   sha: string;
+  buf: ArrayBuffer;
   doc: ReviewDoc;
   store: CommentStore;
 } | null = null;
+
+type LiveSnapshot = { sha: string; buf: ArrayBuffer; label: string; ts: number };
+let revHistory: LiveSnapshot[] = [];
+let revActiveIdx = -1;
 
 let loadSeq = 0;
 let activeAbort: AbortController | null = null;
@@ -98,6 +104,7 @@ let activeAbort: AbortController | null = null;
 let draft: Hit | null = null;
 let draftId: string | null = null;
 let activeId: string | null = null;
+let activeRightTab: 'comments' | 'checks' | 'agent' = 'comments';
 let severity: Severity = 'major';
 let commentFilter: 'open' | 'all' | 'part' = 'open';
 let pendingCardAction: { id: string; kind: 'fixed' | 'wontfix' | 'del' } | null = null;
@@ -514,13 +521,18 @@ async function openBuffer(
   entry?: ModelEntry,
   seq = ++loadSeq,
   signal?: AbortSignal,
+  opts?: { preserveCamera?: boolean; isLiveUpdate?: boolean; fromHistoryIdx?: number },
 ) {
+  const preserveCamera = !!opts?.preserveCamera;
+  const isLiveUpdate = !!opts?.isLiveUpdate;
   const ext = (path.split('.').pop() || '').toLowerCase();
   const display = entry ? entry.displayName : humanizeToken(title);
-  showLoading(
-    display,
-    ext === 'step' || ext === 'stp' ? 'Tessellating STEP via OpenCascade…' : `Parsing ${ext.toUpperCase()} geometry…`,
-  );
+  if (!isLiveUpdate) {
+    showLoading(
+      display,
+      ext === 'step' || ext === 'stp' ? 'Tessellating STEP via OpenCascade…' : `Parsing ${ext.toUpperCase()} geometry…`,
+    );
+  }
 
   const t0 = performance.now();
   let loaded;
@@ -544,6 +556,9 @@ async function openBuffer(
   const sha = rev ?? serverSha ?? (await sha256(buf).catch(() => 'unhashed'));
   if (seq !== loadSeq) return;
 
+  // Skip no-op live reload if file bytes hash identically
+  if (isLiveUpdate && current?.path === path && current.sha === sha) return;
+
   let doc: ReviewDoc;
   try {
     doc = await targetStore.load(path, sha, buf.byteLength);
@@ -555,20 +570,22 @@ async function openBuffer(
   }
   if (seq !== loadSeq) return;
 
+  const sameFileChanged = current?.path === path && current.sha !== sha && !!viewer.model;
   // Same file re-exported: automatically snapshot previous geometry as baseline for Revision Diff
-  if (current?.path === path && current.sha !== sha && viewer.model) {
+  if (sameFileChanged) {
     const exEl = $<HTMLInputElement>('#explode');
     viewer.setExplode(0);
     try {
-      checks.captureBaseline(`previous rev (${current.sha.slice(0, 7)})`, true);
+      checks.captureBaseline(`v${Math.max(1, revHistory.length)} (${current!.sha.slice(0, 7)})`, true);
     } catch {
       /* ignore */
     }
     viewer.setExplode(+exEl.value);
   }
 
+  const wasDiffActive = activeCheck === 'distance';
   checks.clear();
-  viewer.setModel(root, upAxis);
+  viewer.setModel(root, upAxis, { preserveCamera: preserveCamera && current?.path === path });
 
   // Smart default finish unless user explicitly picked one
   if (!userChoseFinish) {
@@ -577,7 +594,28 @@ async function openBuffer(
   }
 
   checks.reset();
-  setActiveCheck('', false);
+  if (sameFileChanged && wasDiffActive) {
+    setActiveCheck('distance', true);
+  } else {
+    setActiveCheck('', false);
+  }
+
+  // Manage live revision timeline for this file
+  if (opts?.fromHistoryIdx != null) {
+    revActiveIdx = opts.fromHistoryIdx;
+  } else if (current?.path !== path) {
+    revHistory = [{ sha, buf, label: 'v1', ts: Date.now() }];
+    revActiveIdx = 0;
+  } else if (sameFileChanged) {
+    const existingIdx = revHistory.findIndex((s) => s.sha === sha);
+    if (existingIdx >= 0) {
+      revActiveIdx = existingIdx;
+    } else {
+      revHistory.push({ sha, buf, label: `v${revHistory.length + 1}`, ts: Date.now() });
+      if (revHistory.length > 10) revHistory.shift();
+      revActiveIdx = revHistory.length - 1;
+    }
+  }
 
   const slash = path.lastIndexOf('/');
   current = {
@@ -587,6 +625,7 @@ async function openBuffer(
     ext,
     entry,
     sha,
+    buf,
     doc,
     store: targetStore,
   };
@@ -596,46 +635,73 @@ async function openBuffer(
   const rawHit = rawModels.find((r) => r.path === path);
   if (rawHit) rawHit.openComments = openN;
 
-  // Reset per-model transient UI state
-  draft = null;
-  draftId = null;
-  activeId = null;
-  pendingCardAction = null;
-  sectionAxis = null;
-  sectionFlip = false;
-  $('#sec-flip').classList.remove('on');
-  $<HTMLInputElement>('#explode').value = '0';
-  $('#explode-val').textContent = '0%';
-  $('#sec-val').textContent = '';
-  if (activeDock === 'section' || activeDock === 'explode') setDock(null);
-  syncDockButtons();
-  hideComposer();
+  if (!preserveCamera) {
+    draft = null;
+    draftId = null;
+    activeId = null;
+    pendingCardAction = null;
+    sectionAxis = null;
+    sectionFlip = false;
+    $('#sec-flip').classList.remove('on');
+    $<HTMLInputElement>('#explode').value = '0';
+    $('#explode-val').textContent = '0%';
+    $('#sec-val').textContent = '';
+    if (activeDock === 'section' || activeDock === 'explode') setDock(null);
+    syncDockButtons();
+    hideComposer();
+  }
 
   updateHeaderPart();
   updateTelemetry(Math.round(performance.now() - t0));
+  renderRevBar();
   buildTree();
   renderComments();
   renderRegionPills();
   renderModelList();
+  updateAgentContextSummary();
   hideLoading();
 
+  if (isLiveUpdate && sameFileChanged) {
+    document.body.classList.remove('stage-flash');
+    void document.body.offsetWidth;
+    document.body.classList.add('stage-flash');
+    setTimeout(() => document.body.classList.remove('stage-flash'), 1000);
+    toast(
+      `Live update: ${display} (${revHistory[revActiveIdx]?.label ?? 'new rev'})`,
+      'ok',
+      {
+        label: 'Inspect Diff',
+        onClick: () => {
+          setRightTab('checks');
+          openRightPanel();
+          setActiveCheck('distance', true);
+        },
+      },
+      6500,
+    );
+    appendAgentModelEvent(display, revHistory[revActiveIdx]?.label ?? sha.slice(0, 7));
+  }
+
   // Scroll active model row gently into view
-  if (entry) {
+  if (entry && !isLiveUpdate) {
     document.querySelector(`.model-row[data-stem="${CSS.escape(entry.stem)}"]`)?.scrollIntoView({ block: 'nearest' });
   }
 
   const wantC = new URLSearchParams(location.hash.slice(1)).get('c');
-  if (wantC) focusComment(wantC);
+  if (wantC && !isLiveUpdate) focusComment(wantC);
 }
 
-async function openUrl(item: RawModel, entry?: ModelEntry) {
+async function openUrl(item: RawModel, entry?: ModelEntry, opts?: { preserveCamera?: boolean; isLiveUpdate?: boolean }) {
+  const isLiveUpdate = !!opts?.isLiveUpdate;
   const seq = ++loadSeq;
   activeAbort?.abort();
   const abort = new AbortController();
   activeAbort = abort;
 
   const display = entry ? entry.displayName : humanizeToken(item.title);
-  showLoading(display, `Fetching ${item.ext.toUpperCase()} (${fmtBytes(item.size) || 'stream'})…`);
+  if (!isLiveUpdate) {
+    showLoading(display, `Fetching ${item.ext.toUpperCase()} (${fmtBytes(item.size) || 'stream'})…`);
+  }
 
   let res: Response;
   try {
@@ -646,7 +712,7 @@ async function openUrl(item: RawModel, entry?: ModelEntry) {
   } catch (err) {
     if ((err as Error)?.name === 'AbortError' || seq !== loadSeq) return;
     hideLoading();
-    toast(`Network error fetching ${display}`, 'err');
+    if (!isLiveUpdate) toast(`Network error fetching ${display}`, 'err');
     return;
   }
   if (seq !== loadSeq) return;
@@ -658,7 +724,7 @@ async function openUrl(item: RawModel, entry?: ModelEntry) {
   }
   if (!res.ok) {
     hideLoading();
-    toast(`Could not load ${display} (HTTP ${res.status})`, 'err');
+    if (!isLiveUpdate) toast(`Could not load ${display} (HTTP ${res.status})`, 'err');
     return;
   }
 
@@ -669,7 +735,7 @@ async function openUrl(item: RawModel, entry?: ModelEntry) {
   } catch (err) {
     if ((err as Error)?.name === 'AbortError' || seq !== loadSeq) return;
     hideLoading();
-    toast(`Failed reading ${display}`, 'err');
+    if (!isLiveUpdate) toast(`Failed reading ${display}`, 'err');
     return;
   }
   if (seq !== loadSeq) return;
@@ -689,7 +755,7 @@ async function openUrl(item: RawModel, entry?: ModelEntry) {
   const existingC = current?.path === item.path ? new URLSearchParams(location.hash.slice(1)).get('c') : null;
   setHash(existingC ? { file: item.path, c: existingC } : { file: item.path });
   const targetStore = item.isWorkspace && workspaceStore ? workspaceStore : localStore;
-  await openBuffer(buf, item.path, item.title, serverSha, targetStore, entry, seq, abort.signal);
+  await openBuffer(buf, item.path, item.title, serverSha, targetStore, entry, seq, abort.signal, opts);
 }
 
 // ---------- workspace / static library boot ----------
@@ -756,6 +822,11 @@ async function initLibrary() {
   rebuildEntries();
   renderRegionPills();
   renderModelList();
+
+  if (workspaceActive) {
+    startLiveWatch();
+    initAgentProviders();
+  }
 
   if (!entries.length) {
     setLeftTab('bodies');
@@ -882,13 +953,17 @@ for (const b of $$<HTMLButtonElement>('#left-tabs button')) {
   b.onclick = () => setLeftTab(b.dataset.tab as 'models' | 'bodies');
 }
 
-function setRightTab(tab: 'comments' | 'checks') {
+function setRightTab(tab: 'comments' | 'checks' | 'agent') {
+  activeRightTab = tab;
   for (const b of $$<HTMLButtonElement>('#right-tabs button')) b.classList.toggle('on', b.dataset.rtab === tab);
   $('#rtab-comments').hidden = tab !== 'comments';
   $('#rtab-checks').hidden = tab !== 'checks';
+  $('#rtab-agent').hidden = tab !== 'agent';
+  if (tab === 'agent') updateAgentContextSummary();
+  updateTether();
 }
 for (const b of $$<HTMLButtonElement>('#right-tabs button')) {
-  b.onclick = () => setRightTab(b.dataset.rtab as 'comments' | 'checks');
+  b.onclick = () => setRightTab(b.dataset.rtab as 'comments' | 'checks' | 'agent');
 }
 
 const isMobile = () => window.innerWidth <= 920;
@@ -1042,9 +1117,10 @@ for (const b of $$<HTMLButtonElement>('#finish-bar button')) {
   b.onclick = () => setFinish(b.dataset.finish as Finish, true);
 }
 
-let edgesOn = false;
+let edgesOn = viewer.isEdgesVisible();
 let wireOn = false;
 let gridOn = true;
+let lightStage = false;
 
 function toggleEdges() {
   edgesOn = !edgesOn;
@@ -1061,9 +1137,17 @@ function toggleGrid() {
   viewer.setGridVisible(gridOn);
   $('#btn-grid').classList.toggle('on', gridOn);
 }
+function toggleStageTheme() {
+  lightStage = !lightStage;
+  document.body.classList.toggle('stage-light', lightStage);
+  viewer.setStageTheme(lightStage ? 'light' : 'dark');
+  $('#btn-stage-theme').classList.toggle('on', lightStage);
+}
+$('#btn-edges').classList.toggle('on', edgesOn);
 $('#btn-edges').onclick = toggleEdges;
 $('#btn-wire').onclick = toggleWire;
 $('#btn-grid').onclick = toggleGrid;
+$('#btn-stage-theme').onclick = toggleStageTheme;
 
 $('#btn-shot').onclick = () => {
   const url = viewer.screenshot();
@@ -1257,19 +1341,108 @@ authorInput.onkeydown = (e) => {
   }
 };
 
+// ---------- spatial card bloom + 60fps SVG Bezier callout tether ----------
+const tetherSvg = $('#tether-layer');
+const tetherGlow = $('#tether-glow');
+const tetherLine = $('#tether-line');
+const tetherSrc = $('#tether-src');
+const tetherDst = $('#tether-dst');
+
+function bloomCardFromPin(card: HTMLElement, pinId: string) {
+  if (isMobile()) return;
+  const p = viewer.pinScreen(pinId);
+  if (!p || !p.visible) return;
+  const r = card.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  const dx = p.x - r.left;
+  const dy = p.y - (r.top + Math.min(26, r.height * 0.35));
+  card.animate(
+    [
+      { transformOrigin: '0% 24px', transform: `translate(${dx}px, ${dy}px) scale(0.12)`, opacity: 0.12 },
+      { transformOrigin: '0% 24px', transform: 'translate(0px, 0px) scale(1)', opacity: 1 },
+    ],
+    { duration: 330, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
+  );
+}
+
+function updateTether() {
+  if (isMobile() || document.body.classList.contains('collapse-right') || activeRightTab !== 'comments') {
+    tetherSvg.classList.remove('visible');
+    return;
+  }
+  let pinId: string | null = null;
+  let card: HTMLElement | null = null;
+  if (draft && !$('#composer').hidden) {
+    pinId = 'draft';
+    card = $('#composer');
+  } else if (activeId) {
+    pinId = activeId;
+    card = document.querySelector<HTMLElement>('#comments li.c-card.active');
+  }
+  if (!pinId || !card) {
+    tetherSvg.classList.remove('visible');
+    return;
+  }
+  const p = viewer.pinScreen(pinId);
+  if (!p || !p.visible) {
+    tetherSvg.classList.remove('visible');
+    return;
+  }
+  const stageR = $('#stage').getBoundingClientRect();
+  if (p.x < stageR.left || p.x > stageR.right || p.y < stageR.top || p.y > stageR.bottom) {
+    tetherSvg.classList.remove('visible');
+    return;
+  }
+  const rightR = $('#right').getBoundingClientRect();
+  const cardR = card.getBoundingClientRect();
+  if (cardR.bottom < rightR.top + 48 || cardR.top > rightR.bottom - 12) {
+    tetherSvg.classList.remove('visible');
+    return;
+  }
+  const sx = p.x;
+  const sy = p.y;
+  const tx = cardR.left;
+  const ty = Math.max(rightR.top + 56, Math.min(rightR.bottom - 20, cardR.top + 24));
+  const span = Math.max(48, Math.abs(tx - sx) * 0.48);
+  const d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${(sx + span).toFixed(1)} ${sy.toFixed(1)}, ${(tx - span).toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+  tetherGlow.setAttribute('d', d);
+  tetherLine.setAttribute('d', d);
+  tetherSrc.setAttribute('cx', sx.toFixed(1));
+  tetherSrc.setAttribute('cy', sy.toFixed(1));
+  tetherDst.setAttribute('cx', tx.toFixed(1));
+  tetherDst.setAttribute('cy', ty.toFixed(1));
+  tetherSvg.classList.toggle('occluded', p.occluded);
+  tetherSvg.classList.add('visible');
+}
+
+viewer.onFrame = updateTether;
+$('#comments').addEventListener('scroll', updateTether, { passive: true });
+
 // ---------- pin composer ----------
 function startDraft(hit: Hit) {
   draft = hit;
   draftId = newId();
   viewer.clearPins();
   drawPins();
-  viewer.addPin('draft', '+', hit.part, hit.local.toArray() as [number, number, number], 'draft', () => {});
+  viewer.addPin(
+    'draft',
+    '+',
+    hit.part,
+    hit.local.toArray() as [number, number, number],
+    'draft',
+    () => {},
+    hit.normal.toArray() as [number, number, number],
+  );
   selectMesh(hit.mesh);
   $('#c-target').innerHTML = `<code>${esc(hit.mesh.name)}</code> · (${hit.local.toArray().map((v) => v.toFixed(1)).join(', ')})`;
   $('#composer').hidden = false;
   setRightTab('comments');
   openRightPanel();
-  $<HTMLTextAreaElement>('#c-text').focus();
+  requestAnimationFrame(() => {
+    bloomCardFromPin($('#composer'), 'draft');
+    updateTether();
+    $<HTMLTextAreaElement>('#c-text').focus();
+  });
 }
 
 function hideComposer() {
@@ -1278,6 +1451,7 @@ function hideComposer() {
   $<HTMLTextAreaElement>('#c-fix').value = '';
   draft = null;
   draftId = null;
+  updateTether();
 }
 
 for (const b of $$<HTMLButtonElement>('#c-sev button')) {
@@ -1392,7 +1566,7 @@ function drawPins() {
   if (!current) return;
   current.doc.comments.forEach((c, i) => {
     const cls = isClosed(c) ? 'done' : c.severity;
-    viewer.addPin(c.id, String(i + 1), c.part, c.anchor.p, cls, () => focusComment(c.id));
+    viewer.addPin(c.id, String(i + 1), c.part, c.anchor.p, cls, () => focusComment(c.id, true), c.anchor.n);
   });
   viewer.highlightPin(activeId);
 }
@@ -1401,7 +1575,15 @@ function renderComments() {
   viewer.clearPins();
   drawPins();
   if (draft) {
-    viewer.addPin('draft', '+', draft.part, draft.local.toArray() as [number, number, number], 'draft', () => {});
+    viewer.addPin(
+      'draft',
+      '+',
+      draft.part,
+      draft.local.toArray() as [number, number, number],
+      'draft',
+      () => {},
+      draft.normal.toArray() as [number, number, number],
+    );
   }
 
   const ol = $('#comments');
@@ -1413,6 +1595,13 @@ function renderComments() {
   headerBadge.textContent = String(openCount);
   headerBadge.hidden = openCount === 0;
   $('#tab-open-count').textContent = openCount > 0 ? String(openCount) : '';
+
+  const dispatchBtn = $('#dispatch-pins-btn');
+  dispatchBtn.hidden = openCount === 0;
+  if (openCount > 0) {
+    $('#dispatch-pins-label').textContent = `Send ${openCount} Open Pin${openCount === 1 ? '' : 's'} to Agent`;
+  }
+  updateAgentContextSummary();
 
   if (!current) return;
 
@@ -1605,15 +1794,18 @@ async function commitCommentAction(
   }
 }
 
-function focusComment(id: string) {
+function focusComment(id: string, fromPin = false) {
   activeId = id;
   const c = current?.doc.comments.find((x) => x.id === id);
   const w = viewer.pinWorld(id);
   if (w) viewer.focus(w);
   if (c) selectMesh(viewer.meshes.find((m) => m.userData.part === c.part) ?? null);
   setRightTab('comments');
+  openRightPanel();
   renderComments();
-  document.querySelector('#comments li.active')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  const card = document.querySelector<HTMLElement>('#comments li.active');
+  card?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  if (fromPin && card) requestAnimationFrame(() => bloomCardFromPin(card, id));
 }
 
 for (const b of $$<HTMLButtonElement>('#filter-pills button')) {
@@ -1667,6 +1859,7 @@ function syncChecksUI() {
     card.classList.toggle('on', card.dataset.check === k);
   }
   $('#tab-check-dot').hidden = !k;
+  $('#rev-diff-btn').classList.toggle('on', k === 'distance');
   $('#chk-run').hidden = !k;
   for (const c of ['overhang', 'wall', 'distance'] as const) {
     $(`#chk-th-${c}`).hidden = c !== k;
@@ -1808,6 +2001,7 @@ document.addEventListener('keydown', (e) => {
   else if (k === 'e') $('#btn-explode').click();
   else if (k === 'g') toggleEdges();
   else if (k === 'w') toggleWire();
+  else if (k === 'b') toggleStageTheme();
   else if (k === '[') $('#toggle-left').click();
   else if (k === ']') $('#toggle-right').click();
   else if (k === 'j' || e.key === 'ArrowDown') {
@@ -1824,8 +2018,491 @@ document.addEventListener('keydown', (e) => {
   else if (k === '6') viewer.view('top');
 });
 
+// ---------- live revision scrubber (Before / After / Instant Diff) ----------
+function renderRevBar() {
+  const bar = $('#rev-bar');
+  const stepsEl = $('#rev-steps');
+  if (revHistory.length < 2 || !current) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  stepsEl.innerHTML = '';
+  revHistory.forEach((snap, idx) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = idx === revActiveIdx ? 'on' : '';
+    b.textContent = idx === revHistory.length - 1 ? `${snap.label} (Live)` : snap.label;
+    b.dataset.tip = `Switch to ${snap.label} (${snap.sha.slice(0, 7)})`;
+    b.onclick = () => {
+      if (!current || idx === revActiveIdx) return;
+      openBuffer(
+        snap.buf,
+        current.path,
+        current.title,
+        snap.sha,
+        current.store,
+        current.entry,
+        ++loadSeq,
+        undefined,
+        { preserveCamera: true, fromHistoryIdx: idx },
+      );
+    };
+    stepsEl.appendChild(b);
+  });
+  $('#rev-diff-btn').classList.toggle('on', activeCheck === 'distance');
+}
+
+$('#rev-diff-btn').onclick = () => {
+  if (activeCheck === 'distance') {
+    setActiveCheck('', true);
+    $('#rev-diff-btn').classList.remove('on');
+    return;
+  }
+  if (!checks.hasBaseline()) {
+    toast('Capturing baseline first — update the model to compare', 'info');
+    return;
+  }
+  setRightTab('checks');
+  openRightPanel();
+  setActiveCheck('distance', true);
+  $('#rev-diff-btn').classList.add('on');
+};
+
+// ---------- real-time workspace SSE watch (Bearer auth in headers via fetch stream) ----------
+async function refreshWorkspaceCatalog() {
+  try {
+    const wr = await fetch(apiUrl('api/workspace'), { headers: apiHeaders() });
+    if (!wr.ok) return;
+    const w = await wr.json();
+    if (!w.enabled) return;
+    rawModels = (w.models || []).map(
+      (m: { path: string; size?: number; openComments?: number; isLfsPointer?: boolean }) => ({
+        title: m.path.split('/').pop() || m.path,
+        path: m.path,
+        url: apiUrl(`api/workspace/file?path=${encodeURIComponent(m.path)}`),
+        ext: (m.path.split('.').pop() || '').toLowerCase(),
+        size: m.size || 0,
+        openComments: m.openComments || 0,
+        isWorkspace: true,
+        isLfsPointer: !!m.isLfsPointer,
+      }),
+    );
+    rebuildEntries();
+    if (current) {
+      current.entry = entries.find((e) => e.all.some((r) => r.path === current!.path));
+    }
+    renderRegionPills();
+    renderModelList();
+  } catch {
+    /* ignore transient refresh failure */
+  }
+}
+
+async function consumeSseStream(
+  res: Response,
+  onEvent: (event: string, data: any) => void,
+) {
+  const reader = res.body?.getReader();
+  if (!reader) return;
+  const dec = new TextDecoder();
+  let buf = '';
+  let evName = 'message';
+  let dataLines: string[] = [];
+
+  const flush = () => {
+    if (!dataLines.length) {
+      evName = 'message';
+      return;
+    }
+    const raw = dataLines.join('\n');
+    dataLines = [];
+    const name = evName;
+    evName = 'message';
+    try {
+      onEvent(name, JSON.parse(raw));
+    } catch {
+      onEvent(name, { raw });
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).replace(/\r$/, '');
+      buf = buf.slice(nl + 1);
+      if (line === '') flush();
+      else if (line.startsWith(':')) continue;
+      else if (line.startsWith('event:')) evName = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+    }
+  }
+  flush();
+}
+
+let liveWatchStarted = false;
+function startLiveWatch() {
+  if (liveWatchStarted || desktop.isDesktop) return;
+  liveWatchStarted = true;
+  const loop = async () => {
+    while (true) {
+      try {
+        const res = await fetch(apiUrl('api/workspace/events'), {
+          headers: { ...apiHeaders(), accept: 'text/event-stream' },
+        });
+        if (!res.ok) break;
+        $('#live-pill').hidden = false;
+        await consumeSseStream(res, async (event, data) => {
+          if (event === 'model-changed' && typeof data?.path === 'string') {
+            const changedPath = data.path as string;
+            if (current && current.path === changedPath) {
+              const rawItem = rawModels.find((r) => r.path === changedPath) ?? {
+                title: current.title,
+                path: changedPath,
+                url: apiUrl(`api/workspace/file?path=${encodeURIComponent(changedPath)}`),
+                ext: current.ext,
+                size: 0,
+                openComments: 0,
+                isWorkspace: true,
+              };
+              await openUrl(rawItem, current.entry, { preserveCamera: true, isLiveUpdate: true });
+            } else {
+              await refreshWorkspaceCatalog();
+            }
+          } else if (event === 'workspace-changed') {
+            await refreshWorkspaceCatalog();
+          } else if (event === 'review-changed' && typeof data?.path === 'string') {
+            if (current && current.path === data.path && workspaceStore) {
+              try {
+                const disk = await workspaceStore.load(current.path, current.sha);
+                const merged = mergeDocs(disk, current.doc);
+                const key = (d: ReviewDoc) => JSON.stringify([d.comments, d.deleted ?? []]);
+                if (key(merged) !== key(current.doc)) {
+                  Object.assign(current.doc, merged);
+                  syncCatalogOpenCount();
+                  buildTree();
+                  renderComments();
+                  toast('Review pins synced live', 'info', undefined, 2400);
+                }
+              } catch {
+                /* ignore transient conflict */
+              }
+            } else {
+              await refreshWorkspaceCatalog();
+            }
+          }
+        });
+      } catch {
+        /* reconnect */
+      }
+      $('#live-pill').hidden = true;
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  };
+  void loop();
+}
+
+// ---------- live Agent Studio (Antigravity / Claude Code / Codex) ----------
+type AgentProvider = { id: 'agy' | 'claude' | 'codex'; name: string; binary: string; available: boolean; version?: string };
+let agentProviders: AgentProvider[] = [];
+let selectedProvider: 'agy' | 'claude' | 'codex' | null = null;
+let agentMode: 'edit' | 'plan' = 'edit';
+const agentSessions: Record<string, string> = {};
+let agentRunning = false;
+let agentAbort: AbortController | null = null;
+
+function renderAgentProviders() {
+  const wrap = $('#agent-providers');
+  wrap.innerHTML = '';
+  if (!agentProviders.length) {
+    wrap.innerHTML = `<span class="meta-text">Start in workspace mode to connect local agents</span>`;
+    return;
+  }
+  for (const p of agentProviders) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `prov-pill${p.available ? ' avail' : ''}${selectedProvider === p.id ? ' on' : ''}`;
+    b.disabled = !p.available || agentRunning;
+    b.dataset.tip = p.available ? `${p.name} (${p.version || p.binary})` : `${p.binary} CLI not found on host`;
+    b.innerHTML = `<span class="prov-dot"></span><span>${esc(p.name)}</span>`;
+    b.onclick = () => {
+      selectedProvider = p.id;
+      renderAgentProviders();
+    };
+    wrap.appendChild(b);
+  }
+}
+
+async function initAgentProviders() {
+  try {
+    const res = await fetch(apiUrl('api/agent/providers'), { headers: apiHeaders() });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data.enabled) return;
+    agentProviders = data.providers || [];
+    const firstAvail = agentProviders.find((p) => p.available);
+    selectedProvider = firstAvail?.id ?? null;
+    renderAgentProviders();
+  } catch {
+    /* ignore */
+  }
+}
+
+function updateAgentContextSummary() {
+  const el = $('#agent-ctx-summary');
+  if (!current) {
+    el.textContent = 'No active part loaded';
+    return;
+  }
+  const openN = current.doc.comments.filter((c) => !isClosed(c)).length;
+  const name = current.entry ? current.entry.displayName : humanizeToken(current.title);
+  el.textContent = `${name}${openN > 0 ? ` · ${openN} open pin${openN === 1 ? '' : 's'}` : ''}`;
+}
+
+function buildAgentPrompt(userRequest: string, includeContext: boolean): string {
+  if (!includeContext || !current) return userRequest;
+  const st = viewer.stats();
+  const openPins = current.doc.comments.filter((c) => !isClosed(c));
+  const lines: string[] = [
+    `[TandemCAD Studio Context]`,
+    `- Active model: ${current.path} (rev ${current.sha.slice(0, 12)})`,
+    `- Bounding box: ${st.size[0].toFixed(1)} x ${st.size[1].toFixed(1)} x ${st.size[2].toFixed(1)} mm (${st.volumeCm3.toFixed(1)} cm³, ~${Math.round(st.petgGrams)} g PETG)`,
+    `- Review file: .tandemcad/reviews/${current.path}.json (Schema 2; never set status="fixed", use "claimed"/"proposed" and thread replies)`,
+  ];
+  if (openPins.length) {
+    lines.push(`- Open review pins (${openPins.length}):`);
+    openPins.forEach((c, idx) => {
+      lines.push(
+        `  ${idx + 1}. [${c.severity.toUpperCase()} id=${c.id}] part="${c.part}" anchor_mm=[${c.anchor.p.join(', ')}] normal=[${c.anchor.n.join(', ')}]: ${c.text}${c.fix ? ` | Suggested fix: ${c.fix}` : ''}`,
+      );
+    });
+  } else {
+    lines.push(`- Open review pins: none`);
+  }
+  lines.push(
+    ``,
+    `When you modify geometry, re-export the updated file in place at ${current.path} so TandemCAD Studio hot-reloads it live in the 3D viewport.`,
+    ``,
+    `User request:`,
+    userRequest,
+  );
+  return lines.join('\n');
+}
+
+function formatAgentProse(raw: string): string {
+  return esc(raw)
+    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+}
+
+function appendAgentModelEvent(partName: string, revLabel: string) {
+  const feed = $('#agent-feed');
+  if (!feed.querySelector('.ag-msg')) return; // don't replace welcome screen if unused
+  const card = document.createElement('div');
+  card.className = 'ag-msg event-card';
+  card.innerHTML = `<span>Updated <strong>${esc(partName)}</strong> (${esc(revLabel)})</span>`;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'mini-btn on';
+  btn.textContent = 'Show Diff';
+  btn.onclick = () => {
+    setRightTab('checks');
+    setActiveCheck('distance', true);
+  };
+  card.appendChild(btn);
+  feed.appendChild(card);
+  feed.scrollTop = feed.scrollHeight;
+}
+
+async function runAgentPrompt(userText: string) {
+  const trimmed = userText.trim();
+  if (!trimmed || agentRunning) return;
+  if (!selectedProvider) {
+    toast('No local agent CLI detected (install agy, claude, or codex) — use Copy Context instead', 'warn', undefined, 5000);
+    return;
+  }
+
+  const includeCtx = $<HTMLInputElement>('#agent-attach-ctx').checked;
+  const fullPrompt = buildAgentPrompt(trimmed, includeCtx);
+  const prov = selectedProvider;
+  const provLabel = agentProviders.find((p) => p.id === prov)?.name || prov;
+
+  const feed = $('#agent-feed');
+  feed.querySelector('.agent-welcome')?.remove();
+
+  // User bubble
+  const uEl = document.createElement('div');
+  uEl.className = 'ag-msg user';
+  uEl.textContent = trimmed;
+  feed.appendChild(uEl);
+
+  // Live streaming bot card
+  const bEl = document.createElement('div');
+  bEl.className = 'ag-msg bot';
+  bEl.innerHTML = `<div class="ag-head"><span class="ag-prov">${esc(provLabel)}</span><span class="ag-timer">Running…</span></div>
+    <div class="ag-tools"></div>
+    <div class="ag-text"></div>`;
+  feed.appendChild(bEl);
+  feed.scrollTop = feed.scrollHeight;
+
+  const timerEl = bEl.querySelector<HTMLElement>('.ag-timer')!;
+  const toolsEl = bEl.querySelector<HTMLElement>('.ag-tools')!;
+  const textEl = bEl.querySelector<HTMLElement>('.ag-text')!;
+  let accText = '';
+
+  agentRunning = true;
+  agentAbort = new AbortController();
+  $('#agent-send').hidden = true;
+  $('#agent-stop').hidden = false;
+  $('#tab-agent-dot').hidden = false;
+  $('#agent-status-text').textContent = `${provLabel} working…`;
+  renderAgentProviders();
+
+  const t0 = Date.now();
+  const tick = setInterval(() => {
+    timerEl.textContent = `${Math.floor((Date.now() - t0) / 1000)}s`;
+  }, 1000);
+
+  try {
+    const res = await fetch(apiUrl('api/agent/run'), {
+      method: 'POST',
+      headers: { ...apiHeaders(), 'content-type': 'application/json', accept: 'text/event-stream' },
+      body: JSON.stringify({
+        provider: prov,
+        prompt: fullPrompt,
+        mode: agentMode,
+        sessionId: agentSessions[prov],
+      }),
+      signal: agentAbort.signal,
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try { const j = await res.json(); if (j.error) msg = j.error; } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+
+    await consumeSseStream(res, (event, data) => {
+      if (event === 'session' && typeof data?.sessionId === 'string') {
+        agentSessions[prov] = data.sessionId;
+      } else if (event === 'text') {
+        if (typeof data?.delta === 'string') accText += data.delta;
+        else if (typeof data?.text === 'string') accText = accText ? `${accText}\n${data.text}` : data.text;
+        textEl.innerHTML = formatAgentProse(accText);
+        feed.scrollTop = feed.scrollHeight;
+      } else if (event === 'tool') {
+        const chip = document.createElement('div');
+        chip.className = 'ag-tool';
+        chip.innerHTML = `<span class="ag-tool-name">${esc(String(data?.name || 'Tool'))}</span><span class="ag-tool-detail">${esc(String(data?.detail || ''))}</span>`;
+        toolsEl.appendChild(chip);
+        feed.scrollTop = feed.scrollHeight;
+      } else if (event === 'error' && data?.message) {
+        const errBox = document.createElement('div');
+        errBox.className = 'ag-err';
+        errBox.textContent = String(data.message);
+        bEl.appendChild(errBox);
+        feed.scrollTop = feed.scrollHeight;
+      } else if (event === 'done') {
+        if (data?.sessionId) agentSessions[prov] = String(data.sessionId);
+        const secs = ((Number(data?.ms) || Date.now() - t0) / 1000).toFixed(1);
+        timerEl.textContent = data?.ok ? `Done · ${secs}s` : `Exited ${data?.code ?? 1} · ${secs}s`;
+      }
+    });
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') {
+      timerEl.textContent = 'Stopped';
+    } else {
+      const errBox = document.createElement('div');
+      errBox.className = 'ag-err';
+      errBox.textContent = (err as Error).message;
+      bEl.appendChild(errBox);
+      timerEl.textContent = 'Failed';
+    }
+  } finally {
+    clearInterval(tick);
+    agentRunning = false;
+    agentAbort = null;
+    $('#agent-send').hidden = false;
+    $('#agent-stop').hidden = true;
+    $('#tab-agent-dot').hidden = true;
+    $('#agent-status-text').textContent = 'Ready · live hot-reload armed';
+    renderAgentProviders();
+  }
+}
+
+for (const b of $$<HTMLButtonElement>('#agent-mode button')) {
+  b.onclick = () => {
+    agentMode = b.dataset.amode as 'edit' | 'plan';
+    for (const o of $$<HTMLButtonElement>('#agent-mode button')) o.classList.toggle('on', o === b);
+  };
+}
+
+$('#agent-copy-ctx').onclick = async () => {
+  const prompt = buildAgentPrompt('Please address the open review pins above and re-export the updated CAD file.', true);
+  await navigator.clipboard?.writeText(prompt).catch(() => {});
+  toast('Copied part + pin context to clipboard', 'ok', undefined, 2600);
+};
+
+$('#agent-new').onclick = () => {
+  if (selectedProvider) delete agentSessions[selectedProvider];
+  const feed = $('#agent-feed');
+  feed.innerHTML = `<div class="agent-welcome">
+    <div class="aw-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 14.6 9.4 21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3Z"/></svg></div>
+    <strong>Fresh agent session ready</strong>
+    <p>Ask for CAD edits, tolerance fixes, or printability checks. Re-exported files stream live into the viewport.</p>
+  </div>`;
+  toast('Started new agent session', 'info', undefined, 1800);
+};
+
+$('#agent-stop').onclick = async () => {
+  agentAbort?.abort();
+  await fetch(apiUrl('api/agent/stop'), { method: 'POST', headers: apiHeaders() }).catch(() => {});
+};
+
+const agentForm = $<HTMLFormElement>('#agent-form');
+const agentInput = $<HTMLTextAreaElement>('#agent-input');
+agentInput.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    e.preventDefault();
+    agentForm.requestSubmit();
+  }
+});
+agentForm.onsubmit = (e) => {
+  e.preventDefault();
+  const txt = agentInput.value.trim();
+  if (!txt) return;
+  agentInput.value = '';
+  void runAgentPrompt(txt);
+};
+
+for (const b of $$<HTMLButtonElement>('#agent-quick button')) {
+  b.onclick = () => {
+    const q = b.dataset.q;
+    if (q === 'fix-pins') {
+      void runAgentPrompt('Claim and address all open review pins on this part, rebuild and re-export the updated STL/STEP in place, and mark each pin proposed with a summary.');
+    } else if (q === 'inspect') {
+      agentMode = 'plan';
+      for (const o of $$<HTMLButtonElement>('#agent-mode button')) o.classList.toggle('on', o.dataset.amode === 'plan');
+      void runAgentPrompt('Audit the CAD script for this part for printability, fastener clearances, thin walls, and overhang risks, and summarize concrete fixes.');
+    } else if (q === 'chamfer') {
+      void runAgentPrompt('Add clean 0.6 mm lead-in chamfers on exposed mating/fastener edges of this part, verify geometry is watertight, and re-export in place.');
+    }
+  };
+}
+
+$('#dispatch-pins-btn').onclick = () => {
+  setRightTab('agent');
+  openRightPanel();
+  const openN = current?.doc.comments.filter((c) => !isClosed(c)).length ?? 0;
+  agentInput.value = `Claim and fix all ${openN} open review pin${openN === 1 ? '' : 's'} on this part, rebuild and re-export the updated model in place, and update each pin status to proposed.`;
+  agentInput.focus();
+};
+
 // Preserve debugging / agent hook
 (window as any).pmcChecks = checks;
 
 // Boot!
+initStudioTooltips();
 initLibrary();

@@ -11,7 +11,7 @@
 // Optional bearer auth: set TANDEMCAD_API_TOKEN=<secret> to require `Authorization: Bearer <secret>`.
 import type { Plugin, Connect } from 'vite';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { constants as fsConstants, createReadStream, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { constants as fsConstants, createReadStream, existsSync, lstatSync, readFileSync, realpathSync, watch as fsWatch, type FSWatcher } from 'node:fs';
 import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -299,13 +299,14 @@ async function scanWorkspaceModels(realRoot: string): Promise<WorkspaceModel[]> 
   return models;
 }
 
-function matchWorkspaceEndpoint(pathname: string): '' | 'root' | 'file' | 'review' {
+function matchWorkspaceEndpoint(pathname: string): '' | 'root' | 'file' | 'review' | 'events' {
   const idx = pathname.indexOf('/api/workspace');
   if (idx === -1) return '';
   const suffix = pathname.slice(idx);
   if (suffix === '/api/workspace') return 'root';
   if (suffix === '/api/workspace/file') return 'file';
   if (suffix === '/api/workspace/review') return 'review';
+  if (suffix === '/api/workspace/events') return 'events';
   return '';
 }
 
@@ -316,6 +317,75 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
   const writeQueues = new Map<string, Promise<unknown>>();
   const shaCache = new Map<string, { size: number; mtimeMs: number; sha256: string }>();
   const guideText = loadAgentGuide();
+
+  // Lazy recursive watcher for SSE clients (auto-closes when last client disconnects so tests never leak handles).
+  const sseClients = new Set<import('node:http').ServerResponse>();
+  let watcher: FSWatcher | null = null;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
+  const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  function broadcastEvent(event: string, data: Record<string, unknown>) {
+    const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const c of sseClients) {
+      try { c.write(payload); } catch { sseClients.delete(c); }
+    }
+  }
+
+  function startWatcher() {
+    if (watcher || !realRoot) return;
+    try {
+      watcher = fsWatch(realRoot, { recursive: true }, (_ev, rawName) => {
+        if (!rawName) return;
+        const rel = String(rawName).replace(/\\/g, '/').replace(/^\/+/, '');
+        if (!rel || rel.endsWith('.tmp') || rel.endsWith('.lock') || rel.endsWith('.lock.reclaim')) return;
+        const segs = rel.split('/');
+        if (segs[0] === '.tandemcad' && segs[1] === 'reviews' && rel.endsWith('.json')) {
+          const modelRel = rel.slice('.tandemcad/reviews/'.length, -'.json'.length);
+          const key = `rev:${modelRel}`;
+          const prev = debounceTimers.get(key);
+          if (prev) clearTimeout(prev);
+          debounceTimers.set(key, setTimeout(() => {
+            debounceTimers.delete(key);
+            broadcastEvent('review-changed', { path: modelRel, ts: Date.now() });
+          }, 220));
+          return;
+        }
+        if (segs.some((s) => s.startsWith('.') || SKIP_DIRS.has(s))) return;
+        if (!MODEL_EXTS.has(extname(rel).toLowerCase())) return;
+        const key = `mod:${rel}`;
+        const prev = debounceTimers.get(key);
+        if (prev) clearTimeout(prev);
+        debounceTimers.set(key, setTimeout(() => {
+          debounceTimers.delete(key);
+          const abs = resolve(realRoot, rel);
+          if (existsSync(abs)) {
+            broadcastEvent('model-changed', { path: rel, ts: Date.now() });
+          } else {
+            broadcastEvent('workspace-changed', { path: rel, ts: Date.now() });
+          }
+        }, 360));
+      });
+      watcher.on('error', () => { /* ignore transient fs.watch errors */ });
+    } catch {
+      /* recursive watch unsupported on this platform; client degrades gracefully */
+    }
+    if (!pingTimer) {
+      pingTimer = setInterval(() => {
+        for (const c of sseClients) {
+          try { c.write(': ping\n\n'); } catch { sseClients.delete(c); }
+        }
+      }, 20_000);
+      pingTimer.unref?.();
+    }
+  }
+
+  function stopWatcherIfIdle() {
+    if (sseClients.size > 0) return;
+    if (watcher) { try { watcher.close(); } catch { /* ignore */ } watcher = null; }
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    for (const t of debounceTimers.values()) clearTimeout(t);
+    debounceTimers.clear();
+  }
 
   function enqueueWrite<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const prev = writeQueues.get(key) ?? Promise.resolve();
@@ -350,6 +420,22 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
     };
 
     if (!realRoot) {
+      if (ep === 'events' && req.method === 'GET') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'text/event-stream; charset=utf-8');
+        res.setHeader('cache-control', 'no-cache, no-transform');
+        res.setHeader('connection', 'keep-alive');
+        res.setHeader('x-accel-buffering', 'no');
+        res.write(`event: ready\ndata: ${JSON.stringify({ rootName: basename(realRoot), ts: Date.now() })}\n\n`);
+        sseClients.add(res);
+        startWatcher();
+        req.on('close', () => {
+          sseClients.delete(res);
+          stopWatcherIfIdle();
+        });
+        return;
+      }
+
       if (ep === 'root' && req.method === 'GET') {
         sendJson(200, { enabled: false, models: [] });
         return;
@@ -364,6 +450,22 @@ export function createWorkspaceMiddleware(workspaceRoot: string | undefined, opt
     }
 
     try {
+      if (ep === 'events' && req.method === 'GET') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'text/event-stream; charset=utf-8');
+        res.setHeader('cache-control', 'no-cache, no-transform');
+        res.setHeader('connection', 'keep-alive');
+        res.setHeader('x-accel-buffering', 'no');
+        res.write(`event: ready\ndata: ${JSON.stringify({ rootName: basename(realRoot), ts: Date.now() })}\n\n`);
+        sseClients.add(res);
+        startWatcher();
+        req.on('close', () => {
+          sseClients.delete(res);
+          stopWatcherIfIdle();
+        });
+        return;
+      }
+
       if (ep === 'root' && req.method === 'GET') {
         const models = await scanWorkspaceModels(realRoot);
         sendJson(200, { enabled: true, rootName: basename(realRoot), models });

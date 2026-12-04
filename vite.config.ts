@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite';
 import { step2glb } from './server/step2glb.ts';
 import { workspace } from './server/workspace.ts';
+import { agentBridge } from './server/agent.ts';
 
 export default defineConfig({
   base: './',
@@ -10,5 +11,5 @@ export default defineConfig({
   preview: {
     allowedHosts: ['.ts.net'],
   },
-  plugins: [step2glb(), workspace()],
+  plugins: [step2glb(), workspace(), agentBridge()],
 });
